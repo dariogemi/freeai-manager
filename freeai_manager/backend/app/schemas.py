@@ -1,0 +1,152 @@
+"""Pydantic v2 schemas for FreeAI Manager API."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+StrategyType = Literal["balanced", "fastest", "smartest", "most_reliable", "round_robin"]
+
+
+class KeyCreate(BaseModel):
+    provider_id: str
+    key: str = ""
+    label: str = ""
+    base_url: str = ""
+    enabled: bool = True
+
+
+class KeyUpdate(BaseModel):
+    label: str | None = None
+    base_url: str | None = None
+    enabled: bool | None = None
+    key: str | None = None
+
+
+class ImportRawRequest(BaseModel):
+    content: str
+    default_provider: str = ""
+    filename: str = "paste.txt"
+    hide_china_gated: bool | None = None
+
+
+class ImportScanFolderRequest(BaseModel):
+    subdir: str = ""
+    default_provider: str = ""
+    hide_china_gated: bool | None = None
+
+
+class ImportCommitItem(BaseModel):
+    provider_id: str
+    key: str = ""
+    label: str = ""
+    base_url: str = ""
+
+
+class ImportCommitRequest(BaseModel):
+    preview_token: str = ""
+    items: list[ImportCommitItem] = Field(default_factory=list)
+    provider_overrides: dict[str, str] = Field(default_factory=dict)
+    include_china_gated: bool = False
+    delete_scanned_files: bool = False
+    validate_after_import: bool = True
+
+
+class EncryptedExportRequest(BaseModel):
+    passphrase: str = Field(..., min_length=8)
+
+
+class EncryptedImportRequest(BaseModel):
+    backup: dict[str, Any]
+    passphrase: str
+
+
+class PoolCreate(BaseModel):
+    slug: str
+    name: str
+    description: str = ""
+    strategy: StrategyType = "balanced"
+    require_vision: bool = False
+    require_tools: bool = False
+    require_json: bool = False
+    free_only: bool = False
+    allowed_providers: list[str] = Field(default_factory=list)
+    preferred_models: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class PoolUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    strategy: StrategyType | None = None
+    require_vision: bool | None = None
+    require_tools: bool | None = None
+    require_json: bool | None = None
+    free_only: bool | None = None
+    allowed_providers: list[str] | None = None
+    preferred_models: list[str] | None = None
+    enabled: bool | None = None
+
+
+class ModelUpdate(BaseModel):
+    enabled: bool | None = None
+    supports_vision: bool | None = None
+    supports_tools: bool | None = None
+    supports_json: bool | None = None
+    is_free: bool | None = None
+
+
+class ModelDiscoverRequest(BaseModel):
+    provider_id: str = ""
+    key_id: int | None = None
+
+
+class AssistantCreate(BaseModel):
+    slug: str
+    name: str
+    description: str = ""
+    model_target: str = "auto:assist_fast"
+    system_prompt: str = ""
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=512, ge=16, le=32768)
+    expose_ha_tools: bool = True
+    allowed_areas: list[str] = Field(default_factory=list)
+    memory_enabled: bool = False
+    enabled: bool = True
+
+
+class AssistantUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    model_target: str | None = None
+    system_prompt: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=16, le=32768)
+    expose_ha_tools: bool | None = None
+    allowed_areas: list[str] | None = None
+    memory_enabled: bool | None = None
+    enabled: bool | None = None
+
+
+class PlaygroundMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str | list[dict[str, Any]]
+
+
+class PlaygroundChatRequest(BaseModel):
+    model: str = "auto"
+    messages: list[PlaygroundMessage]
+    image_data_url: str = ""
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=1024, ge=16, le=8192)
+
+
+class SettingsUpdate(BaseModel):
+    hide_china_gated: bool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=365)
+    max_log_rows: int | None = Field(default=None, ge=500, le=500000)
+    gateway_api_key: str | None = None
+    probe_rate_per_provider_sec: float | None = Field(default=None, ge=0.2, le=30.0)
+    max_concurrent_vision: int | None = Field(default=None, ge=1, le=8)
+    routing_strategy: StrategyType | None = None

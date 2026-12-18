@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: freeai_manager/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -v
+
+  integration-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m py_compile custom_components/freeai_manager/*.py
+      - run: |
+          python -c "
+          import json, pathlib
+          for p in [
+              'hacs.json',
+              'catalog/providers.json',
+              'custom_components/freeai_manager/manifest.json',
+              'custom_components/freeai_manager/strings.json',
+              'custom_components/freeai_manager/translations/en.json',
+              'custom_components/freeai_manager/translations/es.json',
+          ]:
+              json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
+          print('All JSON manifests valid')
+          "
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: freeai_manager/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npx tsc --noEmit
+      - run: npm run build

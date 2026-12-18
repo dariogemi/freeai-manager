@@ -1,0 +1,31 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to FreeAI Manager",
+        "description": "Enter the URL of your FreeAI Manager Home Assistant app. The local app address is auto-detected when available.",
+        "data": {
+          "base_url": "Base URL",
+          "api_key": "Gateway API Key (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to FreeAI Manager. Verify the app is running and the URL/API key are correct."
+    },
+    "abort": {
+      "already_configured": "This FreeAI Manager instance is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "FreeAI Manager Options",
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "llm_hass_api": "Home Assistant LLM API for tools"
+        }
+      }
+    }
+  }
+}

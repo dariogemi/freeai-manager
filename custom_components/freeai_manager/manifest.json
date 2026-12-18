@@ -1,0 +1,11 @@
+{
+  "domain": "freeai_manager",
+  "name": "FreeAI Manager",
+  "codeowners": ["@dariogemi"],
+  "config_flow": true,
+  "documentation": "https://github.com/dariogemi/freeai-manager",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/dariogemi/freeai-manager/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

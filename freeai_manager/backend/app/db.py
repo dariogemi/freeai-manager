@@ -1,0 +1,368 @@
+"""Lightweight SQLite WAL database layer optimized for Raspberry Pi 5."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    encrypted_key TEXT NOT NULL DEFAULT '',
+    key_masked TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL UNIQUE,
+    base_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    cooldown_until REAL NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_ok_at REAL NOT NULL DEFAULT 0,
+    last_checked_at REAL NOT NULL DEFAULT 0,
+    latency_ema_ms REAL NOT NULL DEFAULT 0,
+    requests_ok INTEGER NOT NULL DEFAULT 0,
+    requests_err INTEGER NOT NULL DEFAULT 0,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_provider_status ON api_keys(provider_id, enabled, status);
+
+CREATE TABLE IF NOT EXISTS models (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    supports_vision INTEGER NOT NULL DEFAULT 0,
+    supports_tools INTEGER NOT NULL DEFAULT 0,
+    supports_json INTEGER NOT NULL DEFAULT 0,
+    context_window INTEGER NOT NULL DEFAULT 0,
+    is_free INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'seed',
+    updated_at REAL NOT NULL,
+    UNIQUE(provider_id, model_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_models_provider_enabled ON models(provider_id, enabled);
+
+CREATE TABLE IF NOT EXISTS pools (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    strategy TEXT NOT NULL DEFAULT 'balanced',
+    require_vision INTEGER NOT NULL DEFAULT 0,
+    require_tools INTEGER NOT NULL DEFAULT 0,
+    require_json INTEGER NOT NULL DEFAULT 0,
+    free_only INTEGER NOT NULL DEFAULT 0,
+    allowed_providers_json TEXT NOT NULL DEFAULT '[]',
+    preferred_models_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_system INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS assistants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    model_target TEXT NOT NULL DEFAULT 'auto:assist_fast',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    temperature REAL NOT NULL DEFAULT 0.4,
+    max_tokens INTEGER NOT NULL DEFAULT 1024,
+    expose_ha_tools INTEGER NOT NULL DEFAULT 1,
+    allowed_areas_json TEXT NOT NULL DEFAULT '[]',
+    memory_enabled INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS request_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    requested_model TEXT NOT NULL,
+    resolved_provider TEXT NOT NULL DEFAULT '',
+    resolved_model TEXT NOT NULL DEFAULT '',
+    key_id INTEGER,
+    status_code INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT NOT NULL DEFAULT '',
+    failover_attempts INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Phase 2 additive tables (camera vision rules & smart alert channels)
+CREATE TABLE IF NOT EXISTS camera_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    camera_entity TEXT NOT NULL,
+    frigate_label TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    pool_slug TEXT NOT NULL DEFAULT 'auto:vision',
+    cooldown_sec INTEGER NOT NULL DEFAULT 60,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    channel_type TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+DEFAULT_POOLS: list[dict[str, Any]] = [
+    {
+        "slug": "auto",
+        "name": "Auto (Balanced)",
+        "description": "Balanced default routing across all healthy free and configured providers.",
+        "strategy": "balanced",
+        "require_vision": 0,
+        "require_tools": 0,
+        "require_json": 0,
+        "free_only": 0,
+        "is_system": 1,
+    },
+    {
+        "slug": "auto:assist_fast",
+        "name": "Assist Fast (Voice)",
+        "description": "Low-latency models with tool calling for Home Assistant Assist and voice satellites.",
+        "strategy": "fastest",
+        "require_vision": 0,
+        "require_tools": 1,
+        "require_json": 0,
+        "free_only": 0,
+        "is_system": 1,
+    },
+    {
+        "slug": "auto:vision",
+        "name": "Vision & Cameras",
+        "description": "Multimodal vision models for snapshots, Frigate events, and image attachments.",
+        "strategy": "balanced",
+        "require_vision": 1,
+        "require_tools": 0,
+        "require_json": 0,
+        "free_only": 0,
+        "is_system": 1,
+    },
+    {
+        "slug": "auto:agent_smart",
+        "name": "Smart Agent",
+        "description": "Largest context and strongest reasoning models with tool calling.",
+        "strategy": "smartest",
+        "require_vision": 0,
+        "require_tools": 1,
+        "require_json": 0,
+        "free_only": 0,
+        "is_system": 1,
+    },
+    {
+        "slug": "auto:ai_task",
+        "name": "AI Task (JSON)",
+        "description": "Fast structured JSON output models for Home Assistant automations and evaluations.",
+        "strategy": "fastest",
+        "require_vision": 0,
+        "require_tools": 0,
+        "require_json": 1,
+        "free_only": 0,
+        "is_system": 1,
+    },
+]
+
+DEFAULT_ASSISTANT = {
+    "slug": "home_assistant",
+    "name": "Home Assistant",
+    "description": "Default smart-home voice and chat assistant synced to Home Assistant Assist.",
+    "model_target": "auto:assist_fast",
+    "system_prompt": (
+        "You are a concise, helpful smart-home assistant running inside Home Assistant. "
+        "Answer in the user's language, keep spoken responses brief and natural, "
+        "and use the provided Home Assistant tools when asked to check or control devices."
+    ),
+    "temperature": 0.3,
+    "max_tokens": 512,
+    "expose_ha_tools": 1,
+}
+
+
+class Database:
+    """Thread-safe SQLite WAL wrapper."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            return [dict(row) for row in cur.fetchall()]
+
+    def fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            row = cur.fetchone()
+            return dict(row) if row is not None else None
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(sql, params)
+            return int(cur.lastrowid or 0)
+
+    def seed_defaults(
+        self,
+        *,
+        hide_china_gated: bool = True,
+        retention_days: int = 14,
+        gateway_api_key: str = "",
+    ) -> None:
+        now = time.time()
+        default_settings = {
+            "hide_china_gated": hide_china_gated,
+            "retention_days": retention_days,
+            "max_log_rows": 50000,
+            "gateway_api_key": gateway_api_key,
+            "probe_rate_per_provider_sec": 1.0,
+            "max_concurrent_vision": 2,
+            "routing_strategy": "balanced",
+        }
+        with self.transaction() as conn:
+            for k, v in default_settings.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (k, json.dumps(v)),
+                )
+            for pool in DEFAULT_POOLS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pools (
+                        slug, name, description, strategy,
+                        require_vision, require_tools, require_json, free_only,
+                        allowed_providers_json, preferred_models_json, enabled, is_system
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, ?)
+                    """,
+                    (
+                        pool["slug"],
+                        pool["name"],
+                        pool["description"],
+                        pool["strategy"],
+                        pool["require_vision"],
+                        pool["require_tools"],
+                        pool["require_json"],
+                        pool["free_only"],
+                        pool["is_system"],
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO assistants (
+                    slug, name, description, model_target, system_prompt,
+                    temperature, max_tokens, expose_ha_tools, allowed_areas_json,
+                    memory_enabled, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, 1, ?, ?)
+                """,
+                (
+                    DEFAULT_ASSISTANT["slug"],
+                    DEFAULT_ASSISTANT["name"],
+                    DEFAULT_ASSISTANT["description"],
+                    DEFAULT_ASSISTANT["model_target"],
+                    DEFAULT_ASSISTANT["system_prompt"],
+                    DEFAULT_ASSISTANT["temperature"],
+                    DEFAULT_ASSISTANT["max_tokens"],
+                    DEFAULT_ASSISTANT["expose_ha_tools"],
+                    now,
+                    now,
+                ),
+            )
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self.fetch_one("SELECT value FROM settings WHERE key = ?", (key,))
+        if not row:
+            return default
+        try:
+            return json.loads(row["value"])
+        except json.JSONDecodeError:
+            return row["value"]
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value)),
+        )
+
+    def get_all_settings(self) -> dict[str, Any]:
+        rows = self.fetch_all("SELECT key, value FROM settings")
+        result: dict[str, Any] = {}
+        for row in rows:
+            try:
+                result[row["key"]] = json.loads(row["value"])
+            except json.JSONDecodeError:
+                result[row["key"]] = row["value"]
+        return result
+
+    def prune_old_logs(self, retention_days: int | None = None, max_rows: int | None = None) -> int:
+        days = retention_days if retention_days is not None else int(self.get_setting("retention_days", 14))
+        limit = max_rows if max_rows is not None else int(self.get_setting("max_log_rows", 50000))
+        cutoff = time.time() - (max(1, days) * 86400)
+        deleted = 0
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM request_logs WHERE created_at < ?", (cutoff,))
+            deleted += max(0, cur.rowcount or 0)
+            cur = conn.execute(
+                """
+                DELETE FROM request_logs
+                WHERE id NOT IN (
+                    SELECT id FROM request_logs ORDER BY created_at DESC LIMIT ?
+                )
+                """,
+                (max(100, limit),),
+            )
+            deleted += max(0, cur.rowcount or 0)
+        return deleted

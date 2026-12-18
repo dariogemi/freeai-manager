@@ -1,0 +1,119 @@
+import type {
+  ApiKeyRow,
+  AppSettings,
+  Assistant,
+  CatalogResponse,
+  DashboardData,
+  ImportPreviewResponse,
+  ModelRow,
+  Pool,
+} from './types';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  // Always use relative './...' paths so Home Assistant Ingress prefixes work seamlessly
+  const url = path.startsWith('./') ? path : `./${path.replace(/^\/+/, '')}`;
+  const isFormData = init?.body instanceof FormData;
+  const headers: HeadersInit = isFormData
+    ? { ...(init?.headers ?? {}) }
+    : { 'Content-Type': 'application/json', ...(init?.headers ?? {}) };
+
+  const resp = await fetch(url, { ...init, headers });
+  if (!resp.ok) {
+    let message = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      message = typeof data?.detail === 'string' ? data.detail : JSON.stringify(data?.detail ?? data);
+    } catch {
+      const text = await resp.text();
+      if (text) message = text.slice(0, 200);
+    }
+    throw new Error(message);
+  }
+  return (await resp.json()) as T;
+}
+
+export const api = {
+  getDashboard: () => request<DashboardData>('api/dashboard'),
+  getCatalog: (category = '') =>
+    request<CatalogResponse>(`api/catalog${category ? `?category=${encodeURIComponent(category)}` : ''}`),
+  syncCatalog: () => request<{ catalog_updated: boolean; models_dev_updated: boolean; models_dev_entries: number; warnings: string[] }>('api/catalog/sync', { method: 'POST' }),
+
+  listKeys: (providerId = '') =>
+    request<ApiKeyRow[]>(`api/keys${providerId ? `?provider_id=${encodeURIComponent(providerId)}` : ''}`),
+  createKey: (payload: { provider_id: string; key: string; label?: string; base_url?: string }) =>
+    request<ApiKeyRow>('api/keys', { method: 'POST', body: JSON.stringify(payload) }),
+  updateKey: (id: number, payload: { label?: string; base_url?: string; enabled?: boolean; key?: string }) =>
+    request<ApiKeyRow>(`api/keys/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteKey: (id: number) => request<{ deleted: boolean }>(`api/keys/${id}`, { method: 'DELETE' }),
+  testKey: (id: number) =>
+    request<{ ok: boolean; latency_ms?: number; models_discovered?: number; error?: string }>(`api/keys/${id}/test`, { method: 'POST' }),
+
+  previewImportRaw: (content: string, filename = 'paste.txt', defaultProvider = '') =>
+    request<ImportPreviewResponse>('api/import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ content, filename, default_provider: defaultProvider }),
+    }),
+  previewImportFiles: (files: File[], defaultProvider = '') => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append('files', f, (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name));
+    fd.append('default_provider', defaultProvider);
+    return request<ImportPreviewResponse>('api/import/preview-files', { method: 'POST', body: fd });
+  },
+  scanShareFolder: (subdir = '', defaultProvider = '') =>
+    request<ImportPreviewResponse>('api/import/scan-folder', {
+      method: 'POST',
+      body: JSON.stringify({ subdir, default_provider: defaultProvider }),
+    }),
+  commitImport: (payload: {
+    preview_token: string;
+    provider_overrides?: Record<string, string>;
+    include_china_gated?: boolean;
+    delete_scanned_files?: boolean;
+    validate_after_import?: boolean;
+  }) => request<{ imported: number; skipped: number; deleted_files: number; queued_for_validation: number }>('api/import/commit', { method: 'POST', body: JSON.stringify(payload) }),
+
+  exportFreeLLMAPI: () => request<Record<string, unknown>>('api/export/freellmapi'),
+  exportEncrypted: (passphrase: string) =>
+    request<Record<string, unknown>>('api/export/encrypted', { method: 'POST', body: JSON.stringify({ passphrase }) }),
+  importEncrypted: (backup: Record<string, unknown>, passphrase: string) =>
+    request<{ imported: number; skipped: number }>('api/import/encrypted', { method: 'POST', body: JSON.stringify({ backup, passphrase }) }),
+
+  listPools: () => request<Pool[]>('api/pools'),
+  createPool: (payload: Partial<Pool> & { slug: string; name: string }) =>
+    request<Pool>('api/pools', { method: 'POST', body: JSON.stringify(payload) }),
+  updatePool: (id: number, payload: Partial<Pool>) =>
+    request<Pool>(`api/pools/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deletePool: (id: number) => request<{ deleted: boolean }>(`api/pools/${id}`, { method: 'DELETE' }),
+
+  listModels: () => request<ModelRow[]>('api/models'),
+  updateModel: (id: number, payload: Partial<ModelRow>) =>
+    request<ModelRow>(`api/models/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  discoverModels: (providerId = '') =>
+    request<{ total_discovered: number; results: Array<{ ok: boolean; provider_id: string; count: number; error?: string }> }>('api/models/discover', {
+      method: 'POST',
+      body: JSON.stringify({ provider_id: providerId }),
+    }),
+
+  listAssistants: () => request<Assistant[]>('api/assistants'),
+  createAssistant: (payload: Partial<Assistant> & { slug: string; name: string }) =>
+    request<Assistant>('api/assistants', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAssistant: (id: number, payload: Partial<Assistant>) =>
+    request<Assistant>(`api/assistants/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteAssistant: (id: number) => request<{ deleted: boolean }>(`api/assistants/${id}`, { method: 'DELETE' }),
+
+  playgroundChat: (payload: {
+    model: string;
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+    image_data_url?: string;
+    temperature?: number;
+  }) =>
+    request<{
+      reply: string;
+      meta: { provider_id: string; model_id: string; key_id: number; key_label: string; latency_ms: number; attempts: number };
+    }>('api/playground/chat', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getSettings: () => request<AppSettings>('api/settings'),
+  updateSettings: (payload: Partial<AppSettings>) =>
+    request<AppSettings>('api/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
+  generateGatewayKey: () => request<{ gateway_api_key: string }>('api/settings/generate-gateway-key', { method: 'POST' }),
+};

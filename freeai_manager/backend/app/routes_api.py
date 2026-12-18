@@ -1,0 +1,816 @@
+"""Management REST API endpoints for the Ingress UI and HACS integration."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import time
+from typing import Any
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+
+from . import __version__
+from .catalog_service import CatalogService
+from .crypto import KeyVault, key_fingerprint, mask_key
+from .db import Database
+from .health import HealthChecker
+from .importer import ImporterService
+from .router_engine import RouterEngine, RoutingError
+from .schemas import (
+    AssistantCreate,
+    AssistantUpdate,
+    EncryptedExportRequest,
+    EncryptedImportRequest,
+    ImportCommitRequest,
+    ImportRawRequest,
+    ImportScanFolderRequest,
+    KeyCreate,
+    KeyUpdate,
+    ModelDiscoverRequest,
+    ModelUpdate,
+    PlaygroundChatRequest,
+    PoolCreate,
+    PoolUpdate,
+    SettingsUpdate,
+)
+
+router = APIRouter(tags=["api"])
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_\-:]{0,63}$")
+
+
+def _row_to_pool(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "slug": row["slug"],
+        "name": row["name"],
+        "description": row["description"],
+        "strategy": row["strategy"],
+        "require_vision": bool(row["require_vision"]),
+        "require_tools": bool(row["require_tools"]),
+        "require_json": bool(row["require_json"]),
+        "free_only": bool(row["free_only"]),
+        "allowed_providers": json.loads(row.get("allowed_providers_json") or "[]"),
+        "preferred_models": json.loads(row.get("preferred_models_json") or "[]"),
+        "enabled": bool(row["enabled"]),
+        "is_system": bool(row["is_system"]),
+    }
+
+
+def _row_to_assistant(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "slug": row["slug"],
+        "name": row["name"],
+        "description": row["description"],
+        "model_target": row["model_target"],
+        "system_prompt": row["system_prompt"],
+        "temperature": float(row["temperature"]),
+        "max_tokens": int(row["max_tokens"]),
+        "expose_ha_tools": bool(row["expose_ha_tools"]),
+        "allowed_areas": json.loads(row.get("allowed_areas_json") or "[]"),
+        "memory_enabled": bool(row["memory_enabled"]),
+        "enabled": bool(row["enabled"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _public_key_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "provider_id": row["provider_id"],
+        "label": row["label"],
+        "key_masked": row["key_masked"],
+        "base_url": row["base_url"],
+        "status": row["status"],
+        "cooldown_until": row["cooldown_until"],
+        "error_count": row["error_count"],
+        "last_error": row["last_error"],
+        "last_ok_at": row["last_ok_at"],
+        "last_checked_at": row["last_checked_at"],
+        "latency_ema_ms": round(float(row.get("latency_ema_ms") or 0.0), 1),
+        "requests_ok": row["requests_ok"],
+        "requests_err": row["requests_err"],
+        "tokens_in": row["tokens_in"],
+        "tokens_out": row["tokens_out"],
+        "enabled": bool(row["enabled"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@router.get("/health")
+async def health_check(request: Request) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    health: HealthChecker = request.app.state.health
+    counts = db.fetch_one(
+        """
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active,
+               SUM(CASE WHEN enabled = 1 AND status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+               SUM(CASE WHEN enabled = 1 AND status = 'cooldown' THEN 1 ELSE 0 END) AS cooldown,
+               SUM(CASE WHEN enabled = 1 AND status = 'error' THEN 1 ELSE 0 END) AS errors
+        FROM api_keys
+        """
+    ) or {}
+    return {
+        "status": "ok",
+        "version": __version__,
+        "keys": {
+            "total": int(counts.get("total") or 0),
+            "active": int(counts.get("active") or 0),
+            "healthy": int(counts.get("healthy") or 0),
+            "cooldown": int(counts.get("cooldown") or 0),
+            "errors": int(counts.get("errors") or 0),
+        },
+        "probe_queue": health.queue_size,
+    }
+
+
+@router.get("/api/dashboard")
+async def get_dashboard(request: Request) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    catalog: CatalogService = request.app.state.catalog
+    health: HealthChecker = request.app.state.health
+    since_24h = time.time() - 86400
+
+    key_stats = db.fetch_one(
+        """
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active,
+               SUM(CASE WHEN enabled = 1 AND status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+               SUM(CASE WHEN enabled = 1 AND status = 'pending' THEN 1 ELSE 0 END) AS pending,
+               SUM(CASE WHEN enabled = 1 AND status = 'cooldown' THEN 1 ELSE 0 END) AS cooldown,
+               SUM(CASE WHEN enabled = 1 AND status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(tokens_in) AS total_tokens_in,
+               SUM(tokens_out) AS total_tokens_out
+        FROM api_keys
+        """
+    ) or {}
+    log_stats = db.fetch_one(
+        """
+        SELECT COUNT(*) AS requests_24h,
+               SUM(CASE WHEN status_code = 200 THEN 1 ELSE 0 END) AS ok_24h,
+               SUM(CASE WHEN status_code != 200 THEN 1 ELSE 0 END) AS err_24h,
+               AVG(CASE WHEN status_code = 200 AND latency_ms > 0 THEN latency_ms END) AS avg_latency_ms,
+               SUM(tokens_in + tokens_out) AS tokens_24h
+        FROM request_logs
+        WHERE created_at >= ?
+        """,
+        (since_24h,),
+    ) or {}
+    model_count = (db.fetch_one("SELECT COUNT(*) AS c FROM models WHERE enabled = 1") or {}).get("c", 0)
+    asst_count = (db.fetch_one("SELECT COUNT(*) AS c FROM assistants WHERE enabled = 1") or {}).get("c", 0)
+    recent_logs = db.fetch_all(
+        """
+        SELECT id, request_id, created_at, requested_model, resolved_provider,
+               resolved_model, key_id, status_code, latency_ms, tokens_in, tokens_out,
+               error_message, failover_attempts
+        FROM request_logs
+        ORDER BY created_at DESC
+        LIMIT 25
+        """
+    )
+    provider_breakdown = db.fetch_all(
+        """
+        SELECT provider_id,
+               COUNT(*) AS total,
+               SUM(CASE WHEN enabled = 1 AND status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+               SUM(CASE WHEN enabled = 1 AND status = 'cooldown' THEN 1 ELSE 0 END) AS cooldown,
+               SUM(CASE WHEN enabled = 1 AND status = 'error' THEN 1 ELSE 0 END) AS errors,
+               AVG(CASE WHEN latency_ema_ms > 0 THEN latency_ema_ms END) AS avg_latency_ms
+        FROM api_keys
+        GROUP BY provider_id
+        ORDER BY healthy DESC, total DESC
+        """
+    )
+    for row in provider_breakdown:
+        p = catalog.get_provider(row["provider_id"])
+        row["provider_name"] = p["name"] if p else row["provider_id"]
+        row["avg_latency_ms"] = round(float(row.get("avg_latency_ms") or 0.0), 1)
+
+    return {
+        "version": __version__,
+        "catalog_version": catalog.version,
+        "probe_queue": health.queue_size,
+        "keys": {
+            "total": int(key_stats.get("total") or 0),
+            "active": int(key_stats.get("active") or 0),
+            "healthy": int(key_stats.get("healthy") or 0),
+            "pending": int(key_stats.get("pending") or 0),
+            "cooldown": int(key_stats.get("cooldown") or 0),
+            "errors": int(key_stats.get("errors") or 0),
+            "total_tokens_in": int(key_stats.get("total_tokens_in") or 0),
+            "total_tokens_out": int(key_stats.get("total_tokens_out") or 0),
+        },
+        "traffic_24h": {
+            "requests": int(log_stats.get("requests_24h") or 0),
+            "ok": int(log_stats.get("ok_24h") or 0),
+            "errors": int(log_stats.get("err_24h") or 0),
+            "avg_latency_ms": round(float(log_stats.get("avg_latency_ms") or 0.0), 1),
+            "tokens": int(log_stats.get("tokens_24h") or 0),
+        },
+        "models_enabled": int(model_count or 0),
+        "assistants_enabled": int(asst_count or 0),
+        "provider_breakdown": provider_breakdown,
+        "recent_logs": recent_logs,
+    }
+
+
+@router.get("/api/catalog")
+async def get_catalog(
+    request: Request,
+    category: str = Query(default=""),
+    hide_china_gated: bool | None = Query(default=None),
+) -> dict[str, Any]:
+    catalog: CatalogService = request.app.state.catalog
+    return catalog.list_providers(hide_china_gated=hide_china_gated, category=category)
+
+
+@router.post("/api/catalog/sync")
+async def sync_catalog(request: Request) -> dict[str, Any]:
+    catalog: CatalogService = request.app.state.catalog
+    return await catalog.sync_remote_catalog()
+
+
+@router.get("/api/keys")
+async def list_keys(request: Request, provider_id: str = Query(default="")) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    if provider_id:
+        rows = db.fetch_all("SELECT * FROM api_keys WHERE provider_id = ? ORDER BY id DESC", (provider_id,))
+    else:
+        rows = db.fetch_all("SELECT * FROM api_keys ORDER BY provider_id ASC, id DESC")
+    return [_public_key_row(r) for r in rows]
+
+
+@router.post("/api/keys", status_code=201)
+async def create_key(request: Request, body: KeyCreate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    vault: KeyVault = request.app.state.vault
+    catalog: CatalogService = request.app.state.catalog
+    health: HealthChecker = request.app.state.health
+
+    resolved = catalog.resolve_provider_id(body.provider_id)
+    if not resolved:
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {body.provider_id}")
+    hide_china = bool(db.get_setting("hide_china_gated", True))
+    if hide_china and catalog.is_china_gated(resolved, body.base_url):
+        raise HTTPException(status_code=400, detail="Provider is blocked by anti-China filter")
+
+    provider_info = catalog.get_provider(resolved) or {}
+    is_local = provider_info.get("onboarding") == "local"
+    raw_key = body.key.strip()
+    effective_url = catalog.get_effective_base_url(resolved, body.base_url)
+
+    if not raw_key and not is_local:
+        raise HTTPException(status_code=400, detail="API key is required for this provider")
+    if resolved == "custom" and not effective_url:
+        raise HTTPException(status_code=400, detail="Custom provider requires base_url")
+
+    fp = key_fingerprint(resolved, raw_key, effective_url)
+    if db.fetch_one("SELECT id FROM api_keys WHERE fingerprint = ?", (fp,)):
+        raise HTTPException(status_code=409, detail="This API key is already configured")
+
+    now = time.time()
+    key_id = db.execute(
+        """
+        INSERT INTO api_keys (
+            provider_id, label, encrypted_key, key_masked, fingerprint,
+            base_url, status, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+        """,
+        (
+            resolved,
+            body.label.strip(),
+            vault.encrypt(raw_key),
+            mask_key(raw_key),
+            fp,
+            effective_url,
+            1 if body.enabled else 0,
+            now,
+            now,
+        ),
+    )
+    if body.enabled:
+        health.enqueue(key_id)
+    row = db.fetch_one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+    return _public_key_row(row) if row else {}
+
+
+@router.patch("/api/keys/{key_id}")
+async def update_key(request: Request, key_id: int, body: KeyUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    vault: KeyVault = request.app.state.vault
+    catalog: CatalogService = request.app.state.catalog
+    row = db.fetch_one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Key not found")
+
+    label = body.label.strip() if body.label is not None else row["label"]
+    base_url = catalog.get_effective_base_url(row["provider_id"], body.base_url if body.base_url is not None else row["base_url"])
+    enabled = row["enabled"] if body.enabled is None else (1 if body.enabled else 0)
+    encrypted_key = row["encrypted_key"]
+    key_masked = row["key_masked"]
+    fingerprint = row["fingerprint"]
+    status = row["status"]
+
+    if body.key is not None:
+        raw_key = body.key.strip()
+        encrypted_key = vault.encrypt(raw_key)
+        key_masked = mask_key(raw_key)
+        fingerprint = key_fingerprint(row["provider_id"], raw_key, base_url)
+        status = "pending"
+    elif base_url != row["base_url"]:
+        raw_key = vault.decrypt(row["encrypted_key"])
+        fingerprint = key_fingerprint(row["provider_id"], raw_key, base_url)
+
+    if not enabled:
+        status = "disabled"
+    elif status == "disabled":
+        status = "pending"
+
+    try:
+        db.execute(
+            """
+            UPDATE api_keys
+            SET label = ?, base_url = ?, enabled = ?, encrypted_key = ?,
+                key_masked = ?, fingerprint = ?, status = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (label, base_url, enabled, encrypted_key, key_masked, fingerprint, status, time.time(), key_id),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f"Could not update key (possible duplicate): {exc}")
+    updated = db.fetch_one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+    return _public_key_row(updated) if updated else {}
+
+
+@router.delete("/api/keys/{key_id}")
+async def delete_key(request: Request, key_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    if not db.fetch_one("SELECT id FROM api_keys WHERE id = ?", (key_id,)):
+        raise HTTPException(status_code=404, detail="Key not found")
+    db.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+    return {"deleted": True, "id": key_id}
+
+
+@router.post("/api/keys/{key_id}/test")
+async def test_key(request: Request, key_id: int) -> dict[str, Any]:
+    health: HealthChecker = request.app.state.health
+    return await health.probe_key(key_id)
+
+
+@router.post("/api/import/preview")
+async def import_preview_raw(request: Request, body: ImportRawRequest) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    return importer.preview_sources(
+        [(body.filename or "paste.txt", body.content)],
+        default_provider=body.default_provider,
+        hide_china_gated=body.hide_china_gated,
+    )
+
+
+@router.post("/api/import/preview-files")
+async def import_preview_files(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    default_provider: str = Form(default=""),
+    hide_china_gated: bool | None = Form(default=None),
+) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    sources: list[tuple[str, str]] = []
+    for f in files:
+        content_bytes = await f.read(5 * 1024 * 1024 + 1)
+        if len(content_bytes) > 5 * 1024 * 1024:
+            continue
+        sources.append((f.filename or "upload.txt", content_bytes.decode("utf-8", errors="replace")))
+    return importer.preview_sources(
+        sources,
+        default_provider=default_provider,
+        hide_china_gated=hide_china_gated,
+    )
+
+
+@router.post("/api/import/scan-folder")
+async def import_scan_folder(request: Request, body: ImportScanFolderRequest) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    try:
+        return importer.scan_share_folder(
+            subdir=body.subdir,
+            default_provider=body.default_provider,
+            hide_china_gated=body.hide_china_gated,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/import/commit")
+async def import_commit(request: Request, body: ImportCommitRequest) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    try:
+        return importer.commit_import(
+            preview_token=body.preview_token,
+            direct_items=[i.model_dump() for i in body.items],
+            provider_overrides=body.provider_overrides,
+            include_china_gated=body.include_china_gated,
+            delete_scanned_files=body.delete_scanned_files,
+            validate_after_import=body.validate_after_import,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/api/export/freellmapi")
+async def export_freellmapi(request: Request) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    return importer.export_freellmapi_json()
+
+
+@router.post("/api/export/encrypted")
+async def export_encrypted(request: Request, body: EncryptedExportRequest) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    try:
+        return importer.export_encrypted_backup(body.passphrase)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/import/encrypted")
+async def import_encrypted(request: Request, body: EncryptedImportRequest) -> dict[str, Any]:
+    importer: ImporterService = request.app.state.importer
+    try:
+        return importer.import_encrypted_backup(body.backup, body.passphrase)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to decrypt or import backup: {exc}")
+
+
+@router.get("/api/pools")
+async def list_pools(request: Request) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    rows = db.fetch_all("SELECT * FROM pools ORDER BY is_system DESC, slug ASC")
+    return [_row_to_pool(r) for r in rows]
+
+
+@router.post("/api/pools", status_code=201)
+async def create_pool(request: Request, body: PoolCreate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    slug = body.slug.strip().lower()
+    if not slug.startswith("auto:"):
+        slug = f"auto:{slug}"
+    if not _SLUG_RE.match(slug):
+        raise HTTPException(status_code=400, detail="Invalid pool slug")
+    if db.fetch_one("SELECT id FROM pools WHERE slug = ?", (slug,)):
+        raise HTTPException(status_code=409, detail="Pool slug already exists")
+    pid = db.execute(
+        """
+        INSERT INTO pools (
+            slug, name, description, strategy, require_vision, require_tools,
+            require_json, free_only, allowed_providers_json, preferred_models_json, enabled, is_system
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        """,
+        (
+            slug,
+            body.name.strip(),
+            body.description.strip(),
+            body.strategy,
+            1 if body.require_vision else 0,
+            1 if body.require_tools else 0,
+            1 if body.require_json else 0,
+            1 if body.free_only else 0,
+            json.dumps(body.allowed_providers),
+            json.dumps(body.preferred_models),
+            1 if body.enabled else 0,
+        ),
+    )
+    row = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pid,))
+    return _row_to_pool(row) if row else {}
+
+
+@router.patch("/api/pools/{pool_id}")
+async def update_pool(request: Request, pool_id: int, body: PoolUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    db.execute(
+        """
+        UPDATE pools
+        SET name = ?, description = ?, strategy = ?, require_vision = ?, require_tools = ?,
+            require_json = ?, free_only = ?, allowed_providers_json = ?, preferred_models_json = ?, enabled = ?
+        WHERE id = ?
+        """,
+        (
+            body.name.strip() if body.name is not None else row["name"],
+            body.description.strip() if body.description is not None else row["description"],
+            body.strategy if body.strategy is not None else row["strategy"],
+            int(body.require_vision) if body.require_vision is not None else row["require_vision"],
+            int(body.require_tools) if body.require_tools is not None else row["require_tools"],
+            int(body.require_json) if body.require_json is not None else row["require_json"],
+            int(body.free_only) if body.free_only is not None else row["free_only"],
+            json.dumps(body.allowed_providers) if body.allowed_providers is not None else row["allowed_providers_json"],
+            json.dumps(body.preferred_models) if body.preferred_models is not None else row["preferred_models_json"],
+            int(body.enabled) if body.enabled is not None else row["enabled"],
+            pool_id,
+        ),
+    )
+    updated = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+    return _row_to_pool(updated) if updated else {}
+
+
+@router.delete("/api/pools/{pool_id}")
+async def delete_pool(request: Request, pool_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    if row.get("is_system"):
+        raise HTTPException(status_code=400, detail="System pools cannot be deleted")
+    db.execute("DELETE FROM pools WHERE id = ?", (pool_id,))
+    return {"deleted": True, "id": pool_id}
+
+
+@router.get("/api/models")
+async def list_models_mgmt(
+    request: Request,
+    provider_id: str = Query(default=""),
+    vision_only: bool = Query(default=False),
+    tools_only: bool = Query(default=False),
+    free_only: bool = Query(default=False),
+) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    clauses: list[str] = []
+    params: list[Any] = []
+    if provider_id:
+        clauses.append("provider_id = ?")
+        params.append(provider_id)
+    if vision_only:
+        clauses.append("supports_vision = 1")
+    if tools_only:
+        clauses.append("supports_tools = 1")
+    if free_only:
+        clauses.append("is_free = 1")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = db.fetch_all(f"SELECT * FROM models {where} ORDER BY provider_id, is_free DESC, model_id", tuple(params))
+    for r in rows:
+        r["supports_vision"] = bool(r["supports_vision"])
+        r["supports_tools"] = bool(r["supports_tools"])
+        r["supports_json"] = bool(r["supports_json"])
+        r["is_free"] = bool(r["is_free"])
+        r["enabled"] = bool(r["enabled"])
+    return rows
+
+
+@router.patch("/api/models/{model_pk}")
+async def update_model(request: Request, model_pk: int, body: ModelUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM models WHERE id = ?", (model_pk,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Model not found")
+    db.execute(
+        """
+        UPDATE models
+        SET enabled = ?, supports_vision = ?, supports_tools = ?, supports_json = ?, is_free = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            int(body.enabled) if body.enabled is not None else row["enabled"],
+            int(body.supports_vision) if body.supports_vision is not None else row["supports_vision"],
+            int(body.supports_tools) if body.supports_tools is not None else row["supports_tools"],
+            int(body.supports_json) if body.supports_json is not None else row["supports_json"],
+            int(body.is_free) if body.is_free is not None else row["is_free"],
+            time.time(),
+            model_pk,
+        ),
+    )
+    updated = db.fetch_one("SELECT * FROM models WHERE id = ?", (model_pk,))
+    if updated:
+        for f in ("supports_vision", "supports_tools", "supports_json", "is_free", "enabled"):
+            updated[f] = bool(updated[f])
+    return updated or {}
+
+
+@router.post("/api/models/discover")
+async def discover_models(request: Request, body: ModelDiscoverRequest) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    catalog: CatalogService = request.app.state.catalog
+    if body.key_id:
+        row = db.fetch_one("SELECT * FROM api_keys WHERE id = ?", (body.key_id,))
+        if not row:
+            raise HTTPException(status_code=404, detail="Key not found")
+        return await catalog.discover_models_for_key(row)
+
+    # One enabled key per provider
+    if body.provider_id:
+        keys = db.fetch_all(
+            "SELECT * FROM api_keys WHERE provider_id = ? AND enabled = 1 ORDER BY status='healthy' DESC, id LIMIT 1",
+            (body.provider_id,),
+        )
+    else:
+        keys = db.fetch_all(
+            """
+            SELECT * FROM api_keys
+            WHERE enabled = 1
+            GROUP BY provider_id
+            """
+        )
+    results = []
+    for k in keys:
+        try:
+            results.append(await catalog.discover_models_for_key(k))
+        except Exception as exc:
+            results.append({"ok": False, "provider_id": k["provider_id"], "count": 0, "error": str(exc)})
+    return {"results": results, "total_discovered": sum(int(r.get("count", 0)) for r in results)}
+
+
+@router.get("/api/assistants")
+async def list_assistants(request: Request) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    return [_row_to_assistant(r) for r in db.fetch_all("SELECT * FROM assistants ORDER BY id ASC")]
+
+
+@router.post("/api/assistants", status_code=201)
+async def create_assistant(request: Request, body: AssistantCreate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    slug = body.slug.strip().lower().replace(" ", "_")
+    if not _SLUG_RE.match(slug):
+        raise HTTPException(status_code=400, detail="Invalid assistant slug (use lowercase letters, numbers, _ or -)")
+    if db.fetch_one("SELECT id FROM assistants WHERE slug = ?", (slug,)):
+        raise HTTPException(status_code=409, detail="Assistant slug already exists")
+    now = time.time()
+    aid = db.execute(
+        """
+        INSERT INTO assistants (
+            slug, name, description, model_target, system_prompt,
+            temperature, max_tokens, expose_ha_tools, allowed_areas_json,
+            memory_enabled, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            slug,
+            body.name.strip(),
+            body.description.strip(),
+            body.model_target.strip(),
+            body.system_prompt,
+            body.temperature,
+            body.max_tokens,
+            1 if body.expose_ha_tools else 0,
+            json.dumps(body.allowed_areas),
+            1 if body.memory_enabled else 0,
+            1 if body.enabled else 0,
+            now,
+            now,
+        ),
+    )
+    row = db.fetch_one("SELECT * FROM assistants WHERE id = ?", (aid,))
+    return _row_to_assistant(row) if row else {}
+
+
+@router.patch("/api/assistants/{assistant_id}")
+async def update_assistant(request: Request, assistant_id: int, body: AssistantUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM assistants WHERE id = ?", (assistant_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Assistant not found")
+    db.execute(
+        """
+        UPDATE assistants
+        SET name = ?, description = ?, model_target = ?, system_prompt = ?,
+            temperature = ?, max_tokens = ?, expose_ha_tools = ?, allowed_areas_json = ?,
+            memory_enabled = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            body.name.strip() if body.name is not None else row["name"],
+            body.description.strip() if body.description is not None else row["description"],
+            body.model_target.strip() if body.model_target is not None else row["model_target"],
+            body.system_prompt if body.system_prompt is not None else row["system_prompt"],
+            body.temperature if body.temperature is not None else row["temperature"],
+            body.max_tokens if body.max_tokens is not None else row["max_tokens"],
+            int(body.expose_ha_tools) if body.expose_ha_tools is not None else row["expose_ha_tools"],
+            json.dumps(body.allowed_areas) if body.allowed_areas is not None else row["allowed_areas_json"],
+            int(body.memory_enabled) if body.memory_enabled is not None else row["memory_enabled"],
+            int(body.enabled) if body.enabled is not None else row["enabled"],
+            time.time(),
+            assistant_id,
+        ),
+    )
+    updated = db.fetch_one("SELECT * FROM assistants WHERE id = ?", (assistant_id,))
+    return _row_to_assistant(updated) if updated else {}
+
+
+@router.delete("/api/assistants/{assistant_id}")
+async def delete_assistant(request: Request, assistant_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    if not db.fetch_one("SELECT id FROM assistants WHERE id = ?", (assistant_id,)):
+        raise HTTPException(status_code=404, detail="Assistant not found")
+    db.execute("DELETE FROM assistants WHERE id = ?", (assistant_id,))
+    return {"deleted": True, "id": assistant_id}
+
+
+@router.post("/api/playground/chat")
+async def playground_chat(request: Request, body: PlaygroundChatRequest) -> dict[str, Any]:
+    engine: RouterEngine = request.app.state.router_engine
+    messages: list[dict[str, Any]] = [m.model_dump() for m in body.messages]
+    if body.image_data_url and messages:
+        last = messages[-1]
+        if last.get("role") == "user" and isinstance(last.get("content"), str):
+            last["content"] = [
+                {"type": "text", "text": last["content"]},
+                {"type": "image_url", "image_url": {"url": body.image_data_url}},
+            ]
+    req: dict[str, Any] = {
+        "model": body.model,
+        "messages": messages,
+        "max_tokens": body.max_tokens,
+    }
+    if body.temperature is not None:
+        req["temperature"] = body.temperature
+    try:
+        res = await engine.chat_completion(req)
+    except RoutingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    choice = (res.payload.get("choices") or [{}])[0]
+    reply = (choice.get("message") or {}).get("content") or ""
+    return {
+        "reply": reply,
+        "meta": {
+            "provider_id": res.provider_id,
+            "model_id": res.model_id,
+            "key_id": res.key_id,
+            "key_label": res.key_label,
+            "latency_ms": round(res.latency_ms, 1),
+            "attempts": res.attempts,
+            "usage": res.payload.get("usage", {}),
+        },
+    }
+
+
+@router.get("/api/settings")
+async def get_settings(request: Request) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    settings = db.get_all_settings()
+    settings["share_import_dir"] = str(request.app.state.settings.share_import_dir)
+    settings["catalog_version"] = request.app.state.catalog.version
+    settings["version"] = __version__
+    return settings
+
+
+@router.patch("/api/settings")
+async def update_settings(request: Request, body: SettingsUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    updates = body.model_dump(exclude_none=True)
+    for k, v in updates.items():
+        db.set_setting(k, v)
+    return await get_settings(request)
+
+
+@router.post("/api/settings/generate-gateway-key")
+async def generate_gateway_key(request: Request) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    new_key = f"fam_{secrets.token_urlsafe(24)}"
+    db.set_setting("gateway_api_key", new_key)
+    return {"gateway_api_key": new_key}
+
+
+@router.get("/api/ha/bootstrap")
+async def ha_bootstrap(request: Request) -> dict[str, Any]:
+    """Compact bootstrap payload polled by the Home Assistant HACS integration."""
+    db: Database = request.app.state.db
+    since_24h = time.time() - 86400
+    counts = db.fetch_one(
+        """
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active,
+               SUM(CASE WHEN enabled = 1 AND status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+               SUM(CASE WHEN enabled = 1 AND status = 'cooldown' THEN 1 ELSE 0 END) AS cooldown,
+               SUM(CASE WHEN enabled = 1 AND status = 'error' THEN 1 ELSE 0 END) AS errors
+        FROM api_keys
+        """
+    ) or {}
+    traffic = db.fetch_one(
+        """
+        SELECT COUNT(*) AS requests_24h,
+               AVG(CASE WHEN status_code = 200 AND latency_ms > 0 THEN latency_ms END) AS avg_latency_ms
+        FROM request_logs
+        WHERE created_at >= ?
+        """,
+        (since_24h,),
+    ) or {}
+    pools = [_row_to_pool(r) for r in db.fetch_all("SELECT * FROM pools WHERE enabled = 1 ORDER BY is_system DESC, slug ASC")]
+    assistants = [_row_to_assistant(r) for r in db.fetch_all("SELECT * FROM assistants WHERE enabled = 1 ORDER BY id ASC")]
+    return {
+        "version": __version__,
+        "status": "ok",
+        "metrics": {
+            "active_keys": int(counts.get("active") or 0),
+            "healthy_keys": int(counts.get("healthy") or 0),
+            "cooldown_keys": int(counts.get("cooldown") or 0),
+            "error_keys": int(counts.get("errors") or 0),
+            "requests_24h": int(traffic.get("requests_24h") or 0),
+            "avg_latency_ms": round(float(traffic.get("avg_latency_ms") or 0.0), 1),
+        },
+        "pools": pools,
+        "assistants": assistants,
+    }

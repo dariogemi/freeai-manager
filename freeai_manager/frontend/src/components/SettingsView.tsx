@@ -1,0 +1,155 @@
+import React, { useEffect, useState } from 'react';
+import { Copy, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { api } from '../api';
+import { t } from '../i18n';
+import type { AppSettings, Lang } from '../types';
+
+export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange: (l: Lang) => void }) {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [msg, setMsg] = useState('');
+  const [syncing, setSyncing] = useState(false);
+
+  const load = async () => setSettings(await api.getSettings());
+
+  useEffect(() => {
+    load().catch((e) => setMsg(String(e)));
+  }, []);
+
+  const handleSave = async (patch: Partial<AppSettings>) => {
+    const updated = await api.updateSettings(patch);
+    setSettings(updated);
+    setMsg('Settings updated.');
+    setTimeout(() => setMsg(''), 3000);
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.syncCatalog();
+      setMsg(`Synced! models.dev entries: ${res.models_dev_entries}${res.warnings.length ? ` · Warnings: ${res.warnings.join('; ')}` : ''}`);
+      await load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  if (!settings) return <div className="p-6 text-slate-400">Loading settings...</div>;
+
+  return (
+    <div className="max-w-3xl space-y-6">
+      <h1 className="text-2xl font-bold text-white">{t(lang, 'settings')}</h1>
+      {msg && (
+        <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-4 py-2 text-sm text-indigo-200">{msg}</div>
+      )}
+
+      <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/80 p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="flex items-center gap-2 font-medium text-white">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              Hide China-gated providers (WeChat / +86 / CN KYC)
+            </div>
+            <p className="text-xs text-slate-400">Recommended. Keeps catalog and bulk importer clean of mainland-only signups.</p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.hide_china_gated}
+            onChange={(e) => handleSave({ hide_china_gated: e.target.checked })}
+            className="h-5 w-5"
+          />
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-800 pt-4">
+          <div>
+            <div className="font-medium text-white">Language / Idioma</div>
+            <p className="text-xs text-slate-400">Switch UI language instantly.</p>
+          </div>
+          <div className="flex gap-1">
+            {(['en', 'es'] as const).map((code) => (
+              <button
+                key={code}
+                onClick={() => onLangChange(code)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium uppercase ${
+                  lang === code ? 'bg-indigo-600 text-white' : 'border border-slate-700 text-slate-300'
+                }`}
+              >
+                {code}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-800 pt-4">
+          <div>
+            <div className="font-medium text-white">Log Retention (days)</div>
+            <p className="text-xs text-slate-400">Auto-prunes old SQLite request logs to protect Raspberry Pi 5 SD/SSD storage.</p>
+          </div>
+          <input
+            type="number"
+            min={1}
+            max={365}
+            value={settings.retention_days}
+            onChange={(e) => handleSave({ retention_days: Number(e.target.value) })}
+            className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"
+          />
+        </div>
+
+        <div className="space-y-2 border-t border-slate-800 pt-4">
+          <div className="flex items-center gap-2 font-medium text-white">
+            <KeyRound className="h-4 w-4 text-indigo-400" />
+            Gateway API Key (optional)
+          </div>
+          <p className="text-xs text-slate-400">
+            Protect <code className="text-indigo-300">/v1/*</code> endpoints with a Bearer token. Leave empty for trusted LAN-only access.
+          </p>
+          <div className="flex gap-2">
+            <input
+              value={settings.gateway_api_key}
+              onChange={(e) => setSettings({ ...settings, gateway_api_key: e.target.value })}
+              placeholder="(no auth required)"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+            />
+            <button
+              onClick={async () => {
+                const res = await api.generateGatewayKey();
+                setSettings({ ...settings, gateway_api_key: res.gateway_api_key });
+                setMsg('Generated new gateway API key.');
+              }}
+              className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-white hover:bg-slate-700"
+            >
+              Generate
+            </button>
+            {settings.gateway_api_key && (
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(settings.gateway_api_key);
+                  setMsg('Copied!');
+                }}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+              >
+                <Copy className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-800 pt-4">
+          <div>
+            <div className="font-medium text-white">Catalog & Metadata Sync</div>
+            <p className="text-xs text-slate-400">Catalog v{settings.catalog_version} · Enriches model capabilities from models.dev</p>
+          </div>
+          <button
+            onClick={handleSync}
+            disabled={syncing}
+            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            {t(lang, 'syncCatalog')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
