@@ -7,6 +7,7 @@ import type {
   ImportPreviewResponse,
   ModelRow,
   Pool,
+  PoolCandidate,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -84,10 +85,27 @@ export const api = {
   updatePool: (id: number, payload: Partial<Pool>) =>
     request<Pool>(`api/pools/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deletePool: (id: number) => request<{ deleted: boolean }>(`api/pools/${id}`, { method: 'DELETE' }),
+  getPoolCandidates: (id: number, limit = 80) =>
+    request<{ pool_id: number; slug: string; total_matching: number; candidates: PoolCandidate[] }>(
+      `api/pools/${id}/candidates?limit=${limit}`,
+    ),
+  autoSelectPool: (id: number, payload: { max_models?: number; max_per_provider?: number; lock_strict?: boolean } = {}) =>
+    request<{ pool_id: number; count: number; preferred_models: string[]; pool: Pool }>(`api/pools/${id}/auto-select`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   listModels: () => request<ModelRow[]>('api/models'),
-  updateModel: (id: number, payload: Partial<ModelRow>) =>
+  updateModel: (id: number, payload: Partial<ModelRow> & { reset_health?: boolean }) =>
     request<ModelRow>(`api/models/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  verifyModelsBatch: (limit = 12, providerId = '') =>
+    request<{
+      tested: number;
+      verified: number;
+      quarantined: number;
+      key_errors: number;
+      results: Array<{ provider_id: string; model_id: string; status: string; latency_ms?: number; error?: string }>;
+    }>('api/models/verify-batch', { method: 'POST', body: JSON.stringify({ limit, provider_id: providerId }) }),
   discoverModels: (providerId = '') =>
     request<{ total_discovered: number; results: Array<{ ok: boolean; provider_id: string; count: number; error?: string }> }>('api/models/discover', {
       method: 'POST',

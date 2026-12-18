@@ -16,10 +16,11 @@ from .crypto import KeyVault, key_fingerprint, mask_key
 from .db import Database
 from .health import HealthChecker
 from .importer import ImporterService
-from .router_engine import RouterEngine, RoutingError
+from .router_engine import RouterEngine, RoutingError, compute_feasibility_score
 from .schemas import (
     AssistantCreate,
     AssistantUpdate,
+    AutoSelectPoolRequest,
     EncryptedExportRequest,
     EncryptedImportRequest,
     ImportCommitRequest,
@@ -33,6 +34,7 @@ from .schemas import (
     PoolCreate,
     PoolUpdate,
     SettingsUpdate,
+    VerifyModelsRequest,
 )
 
 router = APIRouter(tags=["api"])
@@ -50,8 +52,14 @@ def _row_to_pool(row: dict[str, Any]) -> dict[str, Any]:
         "require_tools": bool(row["require_tools"]),
         "require_json": bool(row["require_json"]),
         "free_only": bool(row["free_only"]),
+        "min_context_tokens": int(row.get("min_context_tokens") or 0),
+        "max_latency_ms": int(row.get("max_latency_ms") or 0),
+        "only_verified": bool(row.get("only_verified") or 0),
+        "min_success_rate": float(row.get("min_success_rate") or 0.0),
         "allowed_providers": json.loads(row.get("allowed_providers_json") or "[]"),
+        "excluded_providers": json.loads(row.get("excluded_providers_json") or "[]"),
         "preferred_models": json.loads(row.get("preferred_models_json") or "[]"),
+        "strict_models": bool(row.get("strict_models") or 0),
         "enabled": bool(row["enabled"]),
         "is_system": bool(row["is_system"]),
     }
@@ -466,8 +474,10 @@ async def create_pool(request: Request, body: PoolCreate) -> dict[str, Any]:
         """
         INSERT INTO pools (
             slug, name, description, strategy, require_vision, require_tools,
-            require_json, free_only, allowed_providers_json, preferred_models_json, enabled, is_system
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            require_json, free_only, min_context_tokens, max_latency_ms,
+            only_verified, min_success_rate, allowed_providers_json,
+            excluded_providers_json, preferred_models_json, strict_models, enabled, is_system
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         """,
         (
             slug,
@@ -478,8 +488,14 @@ async def create_pool(request: Request, body: PoolCreate) -> dict[str, Any]:
             1 if body.require_tools else 0,
             1 if body.require_json else 0,
             1 if body.free_only else 0,
+            body.min_context_tokens,
+            body.max_latency_ms,
+            1 if body.only_verified else 0,
+            body.min_success_rate,
             json.dumps(body.allowed_providers),
+            json.dumps(body.excluded_providers),
             json.dumps(body.preferred_models),
+            1 if body.strict_models else 0,
             1 if body.enabled else 0,
         ),
     )
@@ -497,7 +513,9 @@ async def update_pool(request: Request, pool_id: int, body: PoolUpdate) -> dict[
         """
         UPDATE pools
         SET name = ?, description = ?, strategy = ?, require_vision = ?, require_tools = ?,
-            require_json = ?, free_only = ?, allowed_providers_json = ?, preferred_models_json = ?, enabled = ?
+            require_json = ?, free_only = ?, min_context_tokens = ?, max_latency_ms = ?,
+            only_verified = ?, min_success_rate = ?, allowed_providers_json = ?,
+            excluded_providers_json = ?, preferred_models_json = ?, strict_models = ?, enabled = ?
         WHERE id = ?
         """,
         (
@@ -508,14 +526,74 @@ async def update_pool(request: Request, pool_id: int, body: PoolUpdate) -> dict[
             int(body.require_tools) if body.require_tools is not None else row["require_tools"],
             int(body.require_json) if body.require_json is not None else row["require_json"],
             int(body.free_only) if body.free_only is not None else row["free_only"],
+            body.min_context_tokens if body.min_context_tokens is not None else int(row.get("min_context_tokens") or 0),
+            body.max_latency_ms if body.max_latency_ms is not None else int(row.get("max_latency_ms") or 0),
+            int(body.only_verified) if body.only_verified is not None else int(row.get("only_verified") or 0),
+            body.min_success_rate if body.min_success_rate is not None else float(row.get("min_success_rate") or 0.0),
             json.dumps(body.allowed_providers) if body.allowed_providers is not None else row["allowed_providers_json"],
+            json.dumps(body.excluded_providers) if body.excluded_providers is not None else (row.get("excluded_providers_json") or "[]"),
             json.dumps(body.preferred_models) if body.preferred_models is not None else row["preferred_models_json"],
+            int(body.strict_models) if body.strict_models is not None else int(row.get("strict_models") or 0),
             int(body.enabled) if body.enabled is not None else row["enabled"],
             pool_id,
         ),
     )
     updated = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
     return _row_to_pool(updated) if updated else {}
+
+
+@router.get("/api/pools/{pool_id}/candidates")
+async def get_pool_candidates(request: Request, pool_id: int, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    engine: RouterEngine = request.app.state.router_engine
+    row = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    candidates = engine.get_candidates(row["slug"])
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for c in candidates:
+        full_id = f"{c.provider_id}/{c.model_id}"
+        if full_id in seen:
+            continue
+        seen.add(full_id)
+        total = c.ok_count + c.err_count
+        items.append(
+            {
+                "full_id": full_id,
+                "provider_id": c.provider_id,
+                "model_id": c.model_id,
+                "context_window": c.context_window,
+                "is_free": c.is_free,
+                "health_status": c.health_status,
+                "key_status": c.status,
+                "ok_count": c.ok_count,
+                "err_count": c.err_count,
+                "success_rate": round(c.ok_count / total, 2) if total > 0 else None,
+                "latency_ms": round(c.model_latency_ms if c.model_latency_ms > 0 else c.latency_ema_ms, 1),
+                "feasibility_score": c.feasibility_score,
+            }
+        )
+        if len(items) >= limit:
+            break
+    return {"pool_id": pool_id, "slug": row["slug"], "total_matching": len(seen), "candidates": items}
+
+
+@router.post("/api/pools/{pool_id}/auto-select")
+async def auto_select_pool(request: Request, pool_id: int, body: AutoSelectPoolRequest) -> dict[str, Any]:
+    engine: RouterEngine = request.app.state.router_engine
+    db: Database = request.app.state.db
+    try:
+        res = engine.auto_select_pool_models(
+            pool_id,
+            max_models=body.max_models,
+            max_per_provider=body.max_per_provider,
+            lock_strict=body.lock_strict,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    row = db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+    return {**res, "pool": _row_to_pool(row) if row else None}
 
 
 @router.delete("/api/pools/{pool_id}")
@@ -537,6 +615,9 @@ async def list_models_mgmt(
     vision_only: bool = Query(default=False),
     tools_only: bool = Query(default=False),
     free_only: bool = Query(default=False),
+    min_context: int = Query(default=0, ge=0),
+    health_status: str = Query(default=""),
+    search: str = Query(default=""),
 ) -> list[dict[str, Any]]:
     db: Database = request.app.state.db
     clauses: list[str] = []
@@ -550,14 +631,42 @@ async def list_models_mgmt(
         clauses.append("supports_tools = 1")
     if free_only:
         clauses.append("is_free = 1")
+    if min_context > 0:
+        clauses.append("context_window >= ?")
+        params.append(min_context)
+    if health_status:
+        clauses.append("health_status = ?")
+        params.append(health_status)
+    if search.strip():
+        clauses.append("(lower(model_id) LIKE ? OR lower(display_name) LIKE ? OR lower(provider_id) LIKE ?)")
+        like = f"%{search.strip().lower()}%"
+        params.extend([like, like, like])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = db.fetch_all(f"SELECT * FROM models {where} ORDER BY provider_id, is_free DESC, model_id", tuple(params))
+
+    key_rows = db.fetch_all("SELECT provider_id, latency_ema_ms, status FROM api_keys WHERE enabled = 1")
+    key_by_prov: dict[str, dict[str, Any]] = {}
+    for k in key_rows:
+        pid = k["provider_id"]
+        if pid not in key_by_prov or (key_by_prov[pid]["status"] != "healthy" and k["status"] == "healthy"):
+            key_by_prov[pid] = k
+
     for r in rows:
         r["supports_vision"] = bool(r["supports_vision"])
         r["supports_tools"] = bool(r["supports_tools"])
         r["supports_json"] = bool(r["supports_json"])
         r["is_free"] = bool(r["is_free"])
         r["enabled"] = bool(r["enabled"])
+        r["health_status"] = str(r.get("health_status") or "unknown")
+        ok_c = int(r.get("ok_count") or 0)
+        err_c = int(r.get("err_count") or 0)
+        r["ok_count"] = ok_c
+        r["err_count"] = err_c
+        r["avg_latency_ms"] = round(float(r.get("avg_latency_ms") or 0.0), 1)
+        r["last_error"] = str(r.get("last_error") or "")
+        r["quarantined_until"] = float(r.get("quarantined_until") or 0.0)
+        r["success_rate"] = round(ok_c / (ok_c + err_c), 2) if (ok_c + err_c) > 0 else None
+        r["feasibility_score"] = compute_feasibility_score(r, key_by_prov.get(r["provider_id"]))
     return rows
 
 
@@ -567,10 +676,20 @@ async def update_model(request: Request, model_pk: int, body: ModelUpdate) -> di
     row = db.fetch_one("SELECT * FROM models WHERE id = ?", (model_pk,))
     if not row:
         raise HTTPException(status_code=404, detail="Model not found")
+    health_status = str(row.get("health_status") or "unknown")
+    err_count = int(row.get("err_count") or 0)
+    last_error = str(row.get("last_error") or "")
+    quarantined_until = float(row.get("quarantined_until") or 0.0)
+    if body.reset_health:
+        health_status = "unknown"
+        err_count = 0
+        last_error = ""
+        quarantined_until = 0.0
     db.execute(
         """
         UPDATE models
-        SET enabled = ?, supports_vision = ?, supports_tools = ?, supports_json = ?, is_free = ?, updated_at = ?
+        SET enabled = ?, supports_vision = ?, supports_tools = ?, supports_json = ?, is_free = ?,
+            health_status = ?, err_count = ?, last_error = ?, quarantined_until = ?, updated_at = ?
         WHERE id = ?
         """,
         (
@@ -579,6 +698,10 @@ async def update_model(request: Request, model_pk: int, body: ModelUpdate) -> di
             int(body.supports_tools) if body.supports_tools is not None else row["supports_tools"],
             int(body.supports_json) if body.supports_json is not None else row["supports_json"],
             int(body.is_free) if body.is_free is not None else row["is_free"],
+            health_status,
+            err_count,
+            last_error,
+            quarantined_until,
             time.time(),
             model_pk,
         ),
@@ -588,6 +711,12 @@ async def update_model(request: Request, model_pk: int, body: ModelUpdate) -> di
         for f in ("supports_vision", "supports_tools", "supports_json", "is_free", "enabled"):
             updated[f] = bool(updated[f])
     return updated or {}
+
+
+@router.post("/api/models/verify-batch")
+async def verify_models_batch(request: Request, body: VerifyModelsRequest) -> dict[str, Any]:
+    engine: RouterEngine = request.app.state.router_engine
+    return await engine.verify_models_batch(limit=body.limit, provider_id=body.provider_id)
 
 
 @router.post("/api/models/discover")

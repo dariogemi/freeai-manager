@@ -74,10 +74,31 @@ export interface Pool {
   require_tools: boolean;
   require_json: boolean;
   free_only: boolean;
+  min_context_tokens: number;
+  max_latency_ms: number;
+  only_verified: boolean;
+  min_success_rate: number;
   allowed_providers: string[];
+  excluded_providers: string[];
   preferred_models: string[];
+  strict_models: boolean;
   enabled: boolean;
   is_system: boolean;
+}
+
+export interface PoolCandidate {
+  full_id: string;
+  provider_id: string;
+  model_id: string;
+  context_window: number;
+  is_free: boolean;
+  health_status: 'unknown' | 'verified' | 'degraded' | 'quarantined';
+  key_status: string;
+  ok_count: number;
+  err_count: number;
+  success_rate: number | null;
+  latency_ms: number;
+  feasibility_score: number;
 }
 
 export interface ModelRow {
@@ -92,6 +113,14 @@ export interface ModelRow {
   is_free: boolean;
   enabled: boolean;
   source: string;
+  health_status: 'unknown' | 'verified' | 'degraded' | 'quarantined';
+  ok_count: number;
+  err_count: number;
+  avg_latency_ms: number;
+  last_error: string;
+  quarantined_until: number;
+  success_rate: number | null;
+  feasibility_score: number;
 }
 
 export interface Assistant {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -65,6 +66,62 @@ def _diversify_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return result
 
 
+def compute_feasibility_score(
+    model_row: dict[str, Any],
+    key_row: dict[str, Any] | None = None,
+) -> float:
+    """Compute a 0..100 feasibility score from health, success rate, free tier, provider reliability, and speed."""
+    health = str(model_row.get("health_status") or "unknown")
+    ok_count = int(model_row.get("ok_count") or 0)
+    err_count = int(model_row.get("err_count") or 0)
+    is_free = bool(model_row.get("is_free"))
+    pid = str(model_row.get("provider_id") or "")
+    model_lat = float(model_row.get("avg_latency_ms") or 0.0)
+    key_lat = float((key_row or {}).get("latency_ema_ms") or 0.0)
+    latency = model_lat if model_lat > 0 else key_lat
+
+    score = 0.0
+    # 1. Verification / health status (max 30)
+    if health == "verified":
+        score += 30.0
+    elif health == "unknown":
+        score += 15.0
+    elif health == "degraded":
+        score -= 15.0
+    elif health == "quarantined":
+        return 0.0
+
+    # 2. Real observed success rate (max 25)
+    total = ok_count + err_count
+    if total > 0:
+        score += 25.0 * (ok_count / total)
+    else:
+        score += 12.5
+
+    # 3. Free tier bonus (max 15)
+    if is_free:
+        score += 15.0
+
+    # 4. Provider reliability tier bonus (max 15)
+    prio = _PROVIDER_PRIORITY.get(pid, 18)
+    score += max(0.0, 15.0 - min(15.0, prio * 0.75))
+
+    # 5. Speed bonus from observed latency (max 15)
+    if latency > 0:
+        if latency <= 800:
+            score += 15.0
+        elif latency <= 1500:
+            score += 12.0
+        elif latency <= 3000:
+            score += 8.0
+        elif latency <= 6000:
+            score += 4.0
+    else:
+        score += 6.0
+
+    return round(max(0.0, min(100.0, score)), 1)
+
+
 @dataclass(slots=True)
 class Candidate:
     key_id: int
@@ -79,6 +136,11 @@ class Candidate:
     context_window: int
     is_free: bool
     status: str
+    health_status: str = "unknown"
+    ok_count: int = 0
+    err_count: int = 0
+    model_latency_ms: float = 0.0
+    feasibility_score: float = 50.0
 
 
 @dataclass(slots=True)
@@ -415,6 +477,62 @@ class RouterEngine:
             ),
         )
 
+    def record_model_success(self, provider_id: str, model_id: str, latency_ms: float) -> None:
+        now = time.time()
+        row = self.db.fetch_one(
+            "SELECT avg_latency_ms FROM models WHERE provider_id = ? AND model_id = ?",
+            (provider_id, model_id),
+        )
+        if not row:
+            return
+        prev = float(row.get("avg_latency_ms") or 0.0)
+        ema = latency_ms if prev <= 0 else (0.3 * latency_ms + 0.7 * prev)
+        self.db.execute(
+            """
+            UPDATE models
+            SET health_status = 'verified',
+                ok_count = ok_count + 1,
+                avg_latency_ms = ?,
+                last_error = '',
+                quarantined_until = 0,
+                updated_at = ?
+            WHERE provider_id = ? AND model_id = ?
+            """,
+            (round(ema, 2), now, provider_id, model_id),
+        )
+
+    def record_model_failure(self, provider_id: str, model_id: str, status_code: int, error_message: str) -> None:
+        now = time.time()
+        row = self.db.fetch_one(
+            "SELECT err_count FROM models WHERE provider_id = ? AND model_id = ?",
+            (provider_id, model_id),
+        )
+        if not row:
+            return
+        new_err = int(row.get("err_count") or 0) + 1
+        short_err = f"HTTP {status_code}: {(error_message or '')[:240]}" if status_code else (error_message or "")[:240]
+        if status_code in (404, 410):
+            # Deprecated / gone model — quarantine for 24h immediately
+            new_status = "quarantined"
+            quarantine_until = now + 86400.0
+        else:
+            # 400 / 422 incompatibility — degrade first, quarantine 30m after 2 hits
+            new_status = "quarantined" if new_err >= 2 else "degraded"
+            quarantine_until = (now + 1800.0) if new_err >= 2 else 0.0
+
+        self.db.execute(
+            """
+            UPDATE models
+            SET health_status = ?,
+                err_count = ?,
+                last_error = ?,
+                quarantined_until = ?,
+                updated_at = ?
+            WHERE provider_id = ? AND model_id = ?
+            """,
+            (new_status, new_err, short_err, quarantine_until, now, provider_id, model_id),
+        )
+
     def resolve_assistant(self, requested_model: str) -> tuple[str, dict[str, Any] | None]:
         if requested_model.startswith("assistant:"):
             slug = requested_model.split(":", 1)[1].strip()
@@ -491,7 +609,10 @@ class RouterEngine:
                 )
             return self._sort_candidates(candidates, "balanced", [])
 
-        model_rows = self.db.fetch_all("SELECT * FROM models WHERE enabled = 1")
+        model_rows = self.db.fetch_all(
+            "SELECT * FROM models WHERE enabled = 1 AND (quarantined_until IS NULL OR quarantined_until <= ?)",
+            (now,),
+        )
         if explicit_model and not pool:
             matching = [m for m in model_rows if m["model_id"] == explicit_model]
             for m in matching:
@@ -512,6 +633,11 @@ class RouterEngine:
                             context_window=int(m.get("context_window") or 0),
                             is_free=bool(m.get("is_free")),
                             status=str(k["status"]),
+                            health_status=str(m.get("health_status") or "unknown"),
+                            ok_count=int(m.get("ok_count") or 0),
+                            err_count=int(m.get("err_count") or 0),
+                            model_latency_ms=float(m.get("avg_latency_ms") or 0.0),
+                            feasibility_score=compute_feasibility_score(m, k),
                         )
                     )
             return self._sort_candidates(candidates, "balanced", [])
@@ -521,20 +647,51 @@ class RouterEngine:
         req_tools = bool(needs_tools or (pool and pool.get("require_tools")))
         req_json = bool(needs_json or (pool and pool.get("require_json")))
         free_only = bool(pool and pool.get("free_only"))
+        min_context = int((pool or {}).get("min_context_tokens") or 0)
+        max_latency = int((pool or {}).get("max_latency_ms") or 0)
+        only_verified = bool(pool and pool.get("only_verified"))
+        min_success = float((pool or {}).get("min_success_rate") or 0.0)
+        strict_models = bool(pool and pool.get("strict_models"))
         strategy = str((pool or {}).get("strategy") or self.db.get_setting("routing_strategy", "balanced"))
         allowed_providers = json.loads((pool or {}).get("allowed_providers_json") or "[]")
+        excluded_providers = json.loads((pool or {}).get("excluded_providers_json") or "[]")
         preferred_models = json.loads((pool or {}).get("preferred_models_json") or "[]")
+        preferred_set = set(preferred_models)
+
+        def matches_preferred(pid: str, mid: str) -> bool:
+            return mid in preferred_set or f"{pid}/{mid}" in preferred_set
 
         def build_from_models(m_list: list[dict[str, Any]]) -> list[Candidate]:
             out: list[Candidate] = []
             for m in m_list:
                 pid = m["provider_id"]
+                mid = m["model_id"]
                 if allowed_providers and pid not in allowed_providers:
+                    continue
+                if excluded_providers and pid in excluded_providers:
                     continue
                 if free_only and not m.get("is_free"):
                     continue
+                if strict_models and preferred_models and not matches_preferred(pid, mid):
+                    continue
+                if min_context > 0 and int(m.get("context_window") or 0) < min_context:
+                    continue
+                m_health = str(m.get("health_status") or "unknown")
+                if only_verified and m_health != "verified":
+                    continue
+                m_ok = int(m.get("ok_count") or 0)
+                m_err = int(m.get("err_count") or 0)
+                if min_success > 0 and (m_ok + m_err) > 0 and (m_ok / (m_ok + m_err)) < min_success:
+                    continue
+                m_lat = float(m.get("avg_latency_ms") or 0.0)
+                if max_latency > 0 and m_lat > 0 and m_lat > max_latency:
+                    continue
                 prov_info = self.catalog.get_provider(pid) or {}
                 for k in keys_by_provider.get(pid, []):
+                    k_lat = float(k.get("latency_ema_ms") or 0.0)
+                    effective_lat = m_lat if m_lat > 0 else k_lat
+                    if max_latency > 0 and effective_lat > 0 and effective_lat > max_latency:
+                        continue
                     base_url = self.catalog.get_effective_base_url(pid, k.get("base_url", ""))
                     if not base_url or "{account_id}" in base_url:
                         continue
@@ -542,37 +699,42 @@ class RouterEngine:
                         Candidate(
                             key_id=int(k["id"]),
                             provider_id=pid,
-                            model_id=m["model_id"],
+                            model_id=mid,
                             base_url=base_url,
                             protocol=str(prov_info.get("protocol", "openai")),
                             encrypted_key=k.get("encrypted_key", ""),
                             key_label=k.get("label", "") or k.get("key_masked", ""),
-                            latency_ema_ms=float(k.get("latency_ema_ms") or 0.0),
+                            latency_ema_ms=k_lat,
                             error_count=int(k.get("error_count") or 0),
                             context_window=int(m.get("context_window") or 0),
                             is_free=bool(m.get("is_free")),
                             status=str(k["status"]),
+                            health_status=m_health,
+                            ok_count=m_ok,
+                            err_count=m_err,
+                            model_latency_ms=m_lat,
+                            feasibility_score=compute_feasibility_score(m, k),
                         )
                     )
             return out
 
-        strict_models = [
+        strict_models_list = [
             m
             for m in model_rows
             if (not req_vision or m.get("supports_vision"))
             and (not req_tools or m.get("supports_tools"))
             and (not req_json or m.get("supports_json"))
         ]
-        candidates = build_from_models(strict_models)
+        candidates = build_from_models(strict_models_list)
 
-        # Relax JSON requirement if no strict model is configured yet, while still keeping vision strict
-        if not candidates and req_json:
+        # Relax JSON requirement if no strict model is configured yet (unless locked strict_models/only_verified)
+        if not candidates and req_json and not strict_models and not only_verified:
             relaxed = [
                 m for m in model_rows if (not req_vision or m.get("supports_vision")) and (not req_tools or m.get("supports_tools"))
             ]
             candidates = build_from_models(relaxed)
 
-        if not candidates and not req_vision:
+        if not candidates and not req_vision and not strict_models and not only_verified and min_context == 0:
             candidates = build_from_models(model_rows)
 
         return self._sort_candidates(candidates, strategy, preferred_models)
@@ -580,10 +742,23 @@ class RouterEngine:
     def _sort_candidates(self, candidates: list[Candidate], strategy: str, preferred_models: list[str]) -> list[Candidate]:
         if not candidates:
             return []
-        pref_rank = {m: idx for idx, m in enumerate(preferred_models)}
+        pref_rank: dict[str, int] = {}
+        for idx, m in enumerate(preferred_models):
+            pref_rank[m] = idx
+
+        def p_rank(c: Candidate) -> int:
+            full = f"{c.provider_id}/{c.model_id}"
+            if full in pref_rank:
+                return pref_rank[full]
+            if c.model_id in pref_rank:
+                return pref_rank[c.model_id]
+            return 999
 
         def status_rank(s: str) -> int:
             return {"healthy": 0, "pending": 1, "cooldown": 2}.get(s, 3)
+
+        def health_rank(h: str) -> int:
+            return {"verified": 0, "unknown": 1, "degraded": 2, "quarantined": 3}.get(h, 2)
 
         def prov_rank(pid: str) -> int:
             return _PROVIDER_PRIORITY.get(pid, 18)
@@ -591,8 +766,15 @@ class RouterEngine:
         def free_rank(is_free: bool) -> int:
             return 0 if is_free else 1
 
+        def eff_lat(c: Candidate) -> float:
+            if c.model_latency_ms > 0:
+                return c.model_latency_ms
+            if c.latency_ema_ms > 0:
+                return c.latency_ema_ms
+            return 1500.0
+
         if strategy == "round_robin":
-            candidates.sort(key=lambda c: (pref_rank.get(c.model_id, 999), free_rank(c.is_free), status_rank(c.status), prov_rank(c.provider_id), c.key_id))
+            candidates.sort(key=lambda c: (p_rank(c), health_rank(c.health_status), free_rank(c.is_free), status_rank(c.status), prov_rank(c.provider_id), c.key_id))
             offset = self._rr_counter % len(candidates)
             self._rr_counter += 1
             return _diversify_candidates(candidates[offset:] + candidates[:offset])
@@ -600,10 +782,11 @@ class RouterEngine:
         if strategy == "fastest":
             candidates.sort(
                 key=lambda c: (
-                    pref_rank.get(c.model_id, 999),
+                    p_rank(c),
+                    health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
-                    c.latency_ema_ms if c.latency_ema_ms > 0 else 1500.0,
+                    eff_lat(c),
                     prov_rank(c.provider_id),
                     c.error_count,
                 )
@@ -611,35 +794,38 @@ class RouterEngine:
         elif strategy == "smartest":
             candidates.sort(
                 key=lambda c: (
-                    pref_rank.get(c.model_id, 999),
+                    p_rank(c),
+                    health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
                     -c.context_window,
+                    -c.feasibility_score,
                     prov_rank(c.provider_id),
-                    c.error_count,
                 )
             )
         elif strategy == "most_reliable":
             candidates.sort(
                 key=lambda c: (
-                    pref_rank.get(c.model_id, 999),
+                    p_rank(c),
+                    health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
+                    -c.feasibility_score,
                     c.error_count,
-                    prov_rank(c.provider_id),
-                    c.latency_ema_ms if c.latency_ema_ms > 0 else 1500.0,
+                    eff_lat(c),
                 )
             )
         else:
             # balanced
             candidates.sort(
                 key=lambda c: (
-                    pref_rank.get(c.model_id, 999),
+                    p_rank(c),
+                    health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
-                    c.error_count,
+                    -c.feasibility_score,
                     prov_rank(c.provider_id),
-                    c.latency_ema_ms if c.latency_ema_ms > 0 else 1200.0,
+                    eff_lat(c),
                 )
             )
         return _diversify_candidates(candidates)
@@ -745,9 +931,10 @@ class RouterEngine:
                             self.health.record_failure(cand.key_id, resp.status_code, err_text)
                             failed_key_ids.add(cand.key_id)
                             continue
-                        if resp.status_code in (400, 404, 422):
-                            # Model-level incompatibility or deprecation — skip model without banning the key
-                            logger.debug("Skipping incompatible model %s", last_err)
+                        if resp.status_code in (400, 404, 410, 422):
+                            # Model-level incompatibility or deprecation — quarantine/degrade model without banning the key
+                            self.record_model_failure(cand.provider_id, cand.model_id, resp.status_code, err_text)
+                            logger.debug("Skipping incompatible/gone model %s", last_err)
                             continue
                         if resp.status_code == 408 or resp.status_code >= 500:
                             self.health.record_failure(cand.key_id, resp.status_code, err_text)
@@ -766,6 +953,7 @@ class RouterEngine:
                     t_out = int(usage.get("completion_tokens") or 0)
 
                     self.health.record_success(cand.key_id, elapsed_ms, t_in, t_out)
+                    self.record_model_success(cand.provider_id, cand.model_id, elapsed_ms)
                     self._log_request(
                         request_id=request_id,
                         requested_model=raw_requested,
@@ -893,7 +1081,8 @@ class RouterEngine:
                     if is_quota_or_payment_error(resp.status_code, err_text):
                         self.health.record_failure(cand.key_id, 402, err_text)
                         failed_key_ids.add(cand.key_id)
-                    elif resp.status_code in (400, 404, 422):
+                    elif resp.status_code in (400, 404, 410, 422):
+                        self.record_model_failure(cand.provider_id, cand.model_id, resp.status_code, err_text)
                         logger.debug("Skipping incompatible streaming model %s", last_err)
                     else:
                         self.health.record_failure(cand.key_id, resp.status_code, err_text)
@@ -906,6 +1095,7 @@ class RouterEngine:
                             yield chunk
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
                         self.health.record_success(candidate.key_id, elapsed_ms)
+                        self.record_model_success(candidate.provider_id, candidate.model_id, elapsed_ms)
                         self._log_request(
                             request_id=request_id,
                             requested_model=raw_requested,
@@ -1004,3 +1194,225 @@ class RouterEngine:
                     continue
 
         raise RoutingError(last_err, status_code=last_status, attempts=len(embed_keys))
+
+    async def verify_models_batch(self, *, limit: int = 12, provider_id: str = "") -> dict[str, Any]:
+        """Run tiny real chat probes on enabled models (diversified by provider) to verify feasibility."""
+        now = time.time()
+        keys_rows = self.db.fetch_all(
+            """
+            SELECT * FROM api_keys
+            WHERE enabled = 1
+              AND status IN ('healthy', 'pending', 'cooldown')
+              AND (status != 'cooldown' OR cooldown_until <= ?)
+            """,
+            (now,),
+        )
+        keys_by_provider: dict[str, dict[str, Any]] = {}
+        for k in keys_rows:
+            pid = k["provider_id"]
+            if provider_id and pid != provider_id:
+                continue
+            prev = keys_by_provider.get(pid)
+            if prev is None or (prev["status"] != "healthy" and k["status"] == "healthy"):
+                keys_by_provider[pid] = k
+
+        if not keys_by_provider:
+            return {"tested": 0, "verified": 0, "quarantined": 0, "key_errors": 0, "results": []}
+
+        model_rows = self.db.fetch_all(
+            "SELECT * FROM models WHERE enabled = 1 AND (quarantined_until IS NULL OR quarantined_until <= ?)",
+            (now,),
+        )
+        candidates: list[Candidate] = []
+        for m in model_rows:
+            pid = m["provider_id"]
+            if pid not in keys_by_provider:
+                continue
+            k = keys_by_provider[pid]
+            base_url = self.catalog.get_effective_base_url(pid, k.get("base_url", ""))
+            if not base_url or "{account_id}" in base_url:
+                continue
+            prov_info = self.catalog.get_provider(pid) or {}
+            candidates.append(
+                Candidate(
+                    key_id=int(k["id"]),
+                    provider_id=pid,
+                    model_id=m["model_id"],
+                    base_url=base_url,
+                    protocol=str(prov_info.get("protocol", "openai")),
+                    encrypted_key=k.get("encrypted_key", ""),
+                    key_label=k.get("label", "") or k.get("key_masked", ""),
+                    latency_ema_ms=float(k.get("latency_ema_ms") or 0.0),
+                    error_count=int(k.get("error_count") or 0),
+                    context_window=int(m.get("context_window") or 0),
+                    is_free=bool(m.get("is_free")),
+                    status=str(k["status"]),
+                    health_status=str(m.get("health_status") or "unknown"),
+                    ok_count=int(m.get("ok_count") or 0),
+                    err_count=int(m.get("err_count") or 0),
+                    model_latency_ms=float(m.get("avg_latency_ms") or 0.0),
+                    feasibility_score=compute_feasibility_score(m, k),
+                )
+            )
+
+        # Prioritize unverified/unknown free models first, diversified across providers
+        candidates.sort(
+            key=lambda c: (
+                {"unknown": 0, "degraded": 1, "verified": 2}.get(c.health_status, 3),
+                0 if c.is_free else 1,
+                _PROVIDER_PRIORITY.get(c.provider_id, 18),
+                -c.context_window,
+            )
+        )
+        batch = _diversify_candidates(candidates)[: max(1, min(limit, 50))]
+
+        semaphore = asyncio.Semaphore(3)
+        prov_locks: dict[str, asyncio.Lock] = {}
+        prov_last: dict[str, float] = {}
+        results: list[dict[str, Any]] = []
+        failed_keys: set[int] = set()
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=8.0, read=20.0, write=10.0, pool=8.0)) as client:
+            async def _probe_one(cand: Candidate) -> dict[str, Any]:
+                if cand.key_id in failed_keys:
+                    return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "skipped_key_error"}
+                lock = prov_locks.setdefault(cand.provider_id, asyncio.Lock())
+                async with semaphore:
+                    async with lock:
+                        if cand.key_id in failed_keys:
+                            return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "skipped_key_error"}
+                        wait = 1.0 - (time.monotonic() - prov_last.get(cand.provider_id, 0.0))
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        raw_key = self.vault.decrypt(cand.encrypted_key)
+                        started = time.perf_counter()
+                        try:
+                            if cand.protocol == "anthropic":
+                                headers = {
+                                    "x-api-key": raw_key,
+                                    "anthropic-version": "2023-06-01",
+                                    "content-type": "application/json",
+                                }
+                                payload = {"model": cand.model_id, "max_tokens": 4, "messages": [{"role": "user", "content": "OK"}]}
+                                resp = await client.post(f"{cand.base_url}/messages", headers=headers, json=payload)
+                            else:
+                                headers = {"content-type": "application/json"}
+                                if raw_key:
+                                    headers["Authorization"] = f"Bearer {raw_key}"
+                                payload = {
+                                    "model": cand.model_id,
+                                    "max_tokens": 4,
+                                    "temperature": 0,
+                                    "messages": [{"role": "user", "content": "Reply OK"}],
+                                }
+                                resp = await client.post(f"{cand.base_url}/chat/completions", headers=headers, json=payload)
+                            elapsed_ms = (time.perf_counter() - started) * 1000.0
+                            prov_last[cand.provider_id] = time.monotonic()
+
+                            if resp.status_code < 400:
+                                self.health.record_success(cand.key_id, elapsed_ms)
+                                self.record_model_success(cand.provider_id, cand.model_id, elapsed_ms)
+                                return {
+                                    "provider_id": cand.provider_id,
+                                    "model_id": cand.model_id,
+                                    "status": "verified",
+                                    "status_code": resp.status_code,
+                                    "latency_ms": round(elapsed_ms, 1),
+                                }
+
+                            err_text = resp.text[:220]
+                            if is_quota_or_payment_error(resp.status_code, err_text):
+                                self.health.record_failure(cand.key_id, 402, err_text)
+                                failed_keys.add(cand.key_id)
+                                return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "key_error", "status_code": 402, "error": err_text}
+                            if resp.status_code in (401, 403, 429):
+                                self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                                failed_keys.add(cand.key_id)
+                                return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "key_error", "status_code": resp.status_code, "error": err_text}
+                            if resp.status_code in (400, 404, 410, 422):
+                                self.record_model_failure(cand.provider_id, cand.model_id, resp.status_code, err_text)
+                                return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "quarantined" if resp.status_code in (404, 410) else "degraded", "status_code": resp.status_code, "error": err_text}
+                            self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                            return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "error", "status_code": resp.status_code, "error": err_text}
+                        except Exception as exc:
+                            prov_last[cand.provider_id] = time.monotonic()
+                            return {"provider_id": cand.provider_id, "model_id": cand.model_id, "status": "error", "status_code": 0, "error": str(exc)[:200]}
+
+            results = list(await asyncio.gather(*(_probe_one(c) for c in batch)))
+
+        return {
+            "tested": sum(1 for r in results if r["status"] != "skipped_key_error"),
+            "verified": sum(1 for r in results if r["status"] == "verified"),
+            "quarantined": sum(1 for r in results if r["status"] in ("quarantined", "degraded")),
+            "key_errors": sum(1 for r in results if r["status"] == "key_error"),
+            "results": results,
+        }
+
+    def auto_select_pool_models(
+        self,
+        pool_id: int,
+        *,
+        max_models: int = 6,
+        max_per_provider: int = 2,
+        lock_strict: bool = False,
+    ) -> dict[str, Any]:
+        """Select the highest-feasibility diverse model set for a pool and save it to preferred_models."""
+        pool = self.db.fetch_one("SELECT * FROM pools WHERE id = ?", (pool_id,))
+        if not pool:
+            raise ValueError("Pool not found")
+
+        # Temporarily inspect all eligible candidates ignoring existing strict preferred_models
+        candidates = self.get_candidates(pool["slug"])
+        if not candidates:
+            return {"selected": [], "pool_id": pool_id, "count": 0}
+
+        # Deduplicate by provider_id/model_id keeping highest feasibility score
+        seen: dict[str, Candidate] = {}
+        for c in candidates:
+            key = f"{c.provider_id}/{c.model_id}"
+            if key not in seen or c.feasibility_score > seen[key].feasibility_score:
+                seen[key] = c
+
+        ranked = sorted(
+            seen.values(),
+            key=lambda c: (
+                {"verified": 0, "unknown": 1, "degraded": 2}.get(c.health_status, 3),
+                0 if c.is_free else 1,
+                -c.feasibility_score,
+                -c.context_window,
+            ),
+        )
+        per_provider: dict[str, int] = {}
+        selected: list[Candidate] = []
+        for c in ranked:
+            if len(selected) >= max_models:
+                break
+            used = per_provider.get(c.provider_id, 0)
+            if used >= max_per_provider:
+                continue
+            per_provider[c.provider_id] = used + 1
+            selected.append(c)
+
+        preferred = [f"{c.provider_id}/{c.model_id}" for c in selected]
+        self.db.execute(
+            "UPDATE pools SET preferred_models_json = ?, strict_models = ? WHERE id = ?",
+            (json.dumps(preferred), 1 if (lock_strict and preferred) else int(pool.get("strict_models") or 0), pool_id),
+        )
+        return {
+            "pool_id": pool_id,
+            "count": len(selected),
+            "preferred_models": preferred,
+            "selected": [
+                {
+                    "provider_id": c.provider_id,
+                    "model_id": c.model_id,
+                    "full_id": f"{c.provider_id}/{c.model_id}",
+                    "feasibility_score": c.feasibility_score,
+                    "health_status": c.health_status,
+                    "context_window": c.context_window,
+                    "latency_ms": round(c.model_latency_ms if c.model_latency_ms > 0 else c.latency_ema_ms, 1),
+                    "is_free": c.is_free,
+                }
+                for c in selected
+            ],
+        }

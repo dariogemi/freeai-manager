@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS models (
     is_free INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'seed',
+    health_status TEXT NOT NULL DEFAULT 'unknown',
+    ok_count INTEGER NOT NULL DEFAULT 0,
+    err_count INTEGER NOT NULL DEFAULT 0,
+    avg_latency_ms REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    quarantined_until REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL,
     UNIQUE(provider_id, model_id)
 );
@@ -65,8 +71,14 @@ CREATE TABLE IF NOT EXISTS pools (
     require_tools INTEGER NOT NULL DEFAULT 0,
     require_json INTEGER NOT NULL DEFAULT 0,
     free_only INTEGER NOT NULL DEFAULT 0,
+    min_context_tokens INTEGER NOT NULL DEFAULT 0,
+    max_latency_ms INTEGER NOT NULL DEFAULT 0,
+    only_verified INTEGER NOT NULL DEFAULT 0,
+    min_success_rate REAL NOT NULL DEFAULT 0,
     allowed_providers_json TEXT NOT NULL DEFAULT '[]',
+    excluded_providers_json TEXT NOT NULL DEFAULT '[]',
     preferred_models_json TEXT NOT NULL DEFAULT '[]',
+    strict_models INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     is_system INTEGER NOT NULL DEFAULT 0
 );
@@ -224,7 +236,37 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotent schema migrations for existing SQLite databases."""
+        migrations = {
+            "models": [
+                ("health_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("ok_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("err_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("avg_latency_ms", "REAL NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT NOT NULL DEFAULT ''"),
+                ("quarantined_until", "REAL NOT NULL DEFAULT 0"),
+            ],
+            "pools": [
+                ("min_context_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_latency_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("only_verified", "INTEGER NOT NULL DEFAULT 0"),
+                ("min_success_rate", "REAL NOT NULL DEFAULT 0"),
+                ("excluded_providers_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("strict_models", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        }
+        for table, columns in migrations.items():
+            existing = {
+                str(row[1])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in columns:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     def close(self) -> None:
         with self._lock:

@@ -71,8 +71,14 @@ class PoolCreate(BaseModel):
     require_tools: bool = False
     require_json: bool = False
     free_only: bool = False
+    min_context_tokens: int = Field(default=0, ge=0)
+    max_latency_ms: int = Field(default=0, ge=0)
+    only_verified: bool = False
+    min_success_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     allowed_providers: list[str] = Field(default_factory=list)
+    excluded_providers: list[str] = Field(default_factory=list)
     preferred_models: list[str] = Field(default_factory=list)
+    strict_models: bool = False
     enabled: bool = True
 
 
@@ -84,8 +90,14 @@ class PoolUpdate(BaseModel):
     require_tools: bool | None = None
     require_json: bool | None = None
     free_only: bool | None = None
+    min_context_tokens: int | None = Field(default=None, ge=0)
+    max_latency_ms: int | None = Field(default=None, ge=0)
+    only_verified: bool | None = None
+    min_success_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     allowed_providers: list[str] | None = None
+    excluded_providers: list[str] | None = None
     preferred_models: list[str] | None = None
+    strict_models: bool | None = None
     enabled: bool | None = None
 
 
@@ -95,6 +107,18 @@ class ModelUpdate(BaseModel):
     supports_tools: bool | None = None
     supports_json: bool | None = None
     is_free: bool | None = None
+    reset_health: bool | None = None
+
+
+class VerifyModelsRequest(BaseModel):
+    limit: int = Field(default=12, ge=1, le=50)
+    provider_id: str = ""
+
+
+class AutoSelectPoolRequest(BaseModel):
+    max_models: int = Field(default=6, ge=1, le=30)
+    max_per_provider: int = Field(default=2, ge=1, le=10)
+    lock_strict: bool = False
 
 
 class ModelDiscoverRequest(BaseModel):

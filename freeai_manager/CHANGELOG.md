@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+- **Smart Model Set Builder (FreeLLMAPI-style):** Configure every pool with **Min Context (Tokens)** (`32K+` to `1M+`), **Max Speed (Latency)**, **Capabilities** (`Vision`, `Tools`, `JSON`, `Free Only`), **Feasibility** (`Verified Only`, `Min Success Rate`), **Provider Include / Exclude** chips, and **Lock to Selected Set Only** (`strict_models`).
+- **Live Feasibility Verifier (`POST /api/models/verify-batch`):** 1-click tiny real chat probes across providers to mark working models as `verified` with real latency, quarantine dead `404`/`410` models, and put exhausted `402` keys in cooldown.
+- **Auto-Select Best Set (`POST /api/pools/{id}/auto-select`):** Automatically picks the highest-feasibility, provider-diversified model set for any pool.
+- **`HTTP 410 Gone` Auto-Quarantine:** Deprecated/removed models (like retired NVIDIA NIM models) are quarantined for 24h without banning the key, with a 1-click **Reset / Unquarantine** button in the UI.
+- **Feasibility Score (`0–100`):** Combines health status, real success rate, free tier, provider reliability, and observed latency.
+- **Idempotent SQLite Migrations:** Existing `0.1.x` installations upgrade seamlessly without losing keys, pools, or assistants.
+
 ## 0.1.1
 - **Fixed `HTTP 402 Payment Required` aborting failover:** Router now transparently fails over on `402` (exhausted credits/balance) and `400`/`404`/`422` (model unavailable/incompatible), and skips any key that already failed with a key-level error during the same request.
 - **Prevented `/models` probe from resurrecting `402` keys:** Keys hitting payment/credit errors enter a 6-hour cooldown and are excluded from `GET /models` recovery probes. Probe latency no longer pollutes chat `latency_ema_ms` or `requests_ok`.
