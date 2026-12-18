@@ -12,6 +12,23 @@ from .db import Database
 
 logger = logging.getLogger(__name__)
 
+_QUOTA_ERROR_TERMS = (
+    "402",
+    "payment required",
+    "insufficient",
+    "credit",
+    "balance",
+    "exceeded your monthly included credits",
+    "billing",
+)
+
+
+def is_quota_or_payment_error(status_code: int, error_message: str) -> bool:
+    if status_code == 402:
+        return True
+    low = (error_message or "").lower()
+    return any(term in low for term in _QUOTA_ERROR_TERMS)
+
 
 class HealthChecker:
     """Tracks key health passively and validates pending/recovering keys with rate limiting."""
@@ -65,11 +82,42 @@ class HealthChecker:
         latency_ms: float,
         tokens_in: int = 0,
         tokens_out: int = 0,
+        *,
+        update_latency: bool = True,
     ) -> None:
         now = time.time()
-        row = self.db.fetch_one("SELECT latency_ema_ms FROM api_keys WHERE id = ?", (key_id,))
+        row = self.db.fetch_one(
+            "SELECT latency_ema_ms, status, last_error, cooldown_until FROM api_keys WHERE id = ?",
+            (key_id,),
+        )
         if not row:
             return
+
+        if not update_latency:
+            # A GET /models probe cannot verify restored chat credits after a 402/payment cooldown.
+            last_err = str(row.get("last_error") or "")
+            cooldown_until = float(row.get("cooldown_until") or 0.0)
+            if cooldown_until > now and is_quota_or_payment_error(0, last_err):
+                self.db.execute(
+                    "UPDATE api_keys SET last_checked_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, key_id),
+                )
+                return
+            self.db.execute(
+                """
+                UPDATE api_keys
+                SET status = CASE WHEN enabled = 1 THEN 'healthy' ELSE 'disabled' END,
+                    cooldown_until = 0,
+                    error_count = 0,
+                    last_error = '',
+                    last_checked_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, key_id),
+            )
+            return
+
         prev_ema = float(row.get("latency_ema_ms") or 0.0)
         new_ema = latency_ms if prev_ema <= 0 else (0.3 * latency_ms + 0.7 * prev_ema)
         self.db.execute(
@@ -91,7 +139,14 @@ class HealthChecker:
             (now, now, round(new_ema, 2), max(0, tokens_in), max(0, tokens_out), now, key_id),
         )
 
-    def record_failure(self, key_id: int, status_code: int, error_message: str) -> None:
+    def record_failure(
+        self,
+        key_id: int,
+        status_code: int,
+        error_message: str,
+        *,
+        from_probe: bool = False,
+    ) -> None:
         now = time.time()
         row = self.db.fetch_one("SELECT error_count, enabled FROM api_keys WHERE id = ?", (key_id,))
         if not row:
@@ -99,12 +154,21 @@ class HealthChecker:
         err_count = int(row.get("error_count") or 0) + 1
         enabled = bool(row.get("enabled", 1))
         short_err = (error_message or "")[:280]
+        formatted_err = f"HTTP {status_code}: {short_err}" if status_code else short_err
 
         if not enabled:
             new_status = "disabled"
             cooldown_until = 0.0
+        elif is_quota_or_payment_error(status_code, error_message):
+            # 6h cooldown; /models probe will NOT auto-resurrect this key.
+            new_status = "cooldown"
+            cooldown_until = now + 21600.0
         elif status_code in (401, 403):
             new_status = "error"
+            cooldown_until = now + 3600.0
+        elif status_code == 404 and from_probe:
+            # Non-standard endpoint without /models: stop spamming every 30s.
+            new_status = "error" if err_count >= 2 else "cooldown"
             cooldown_until = now + 3600.0
         elif status_code == 429:
             # 60s -> 180s -> 600s cap
@@ -129,7 +193,7 @@ class HealthChecker:
                 updated_at = ?
             WHERE id = ?
             """,
-            (new_status, cooldown_until, err_count, short_err, now, now, key_id),
+            (new_status, cooldown_until, err_count, formatted_err[:300], now, now, key_id),
         )
 
     async def probe_key(self, key_id: int) -> dict[str, Any]:
@@ -158,7 +222,7 @@ class HealthChecker:
                 self._last_probe_by_provider[provider_id] = time.monotonic()
 
         if result.get("ok"):
-            self.record_success(key_id, elapsed_ms)
+            self.record_success(key_id, elapsed_ms, update_latency=False)
             return {
                 "ok": True,
                 "key_id": key_id,
@@ -168,7 +232,7 @@ class HealthChecker:
             }
 
         status_code = int(result.get("status_code") or 0)
-        self.record_failure(key_id, status_code, str(result.get("error", "Probe failed")))
+        self.record_failure(key_id, status_code, str(result.get("error", "Probe failed")), from_probe=True)
         return {
             "ok": False,
             "key_id": key_id,
@@ -176,6 +240,32 @@ class HealthChecker:
             "status_code": status_code,
             "error": str(result.get("error", "Probe failed")),
         }
+
+    def get_due_recovery_ids(self, now: float | None = None, limit: int = 20) -> list[int]:
+        ts = time.time() if now is None else now
+        rows = self.db.fetch_all(
+            """
+            SELECT id FROM api_keys
+            WHERE enabled = 1
+              AND (
+                status = 'pending'
+                OR (
+                  status = 'cooldown'
+                  AND cooldown_until > 0
+                  AND cooldown_until <= ?
+                  AND lower(last_error) NOT LIKE '%402%'
+                  AND lower(last_error) NOT LIKE '%payment%'
+                  AND lower(last_error) NOT LIKE '%credit%'
+                  AND lower(last_error) NOT LIKE '%insufficient%'
+                  AND lower(last_error) NOT LIKE '%balance%'
+                  AND lower(last_error) NOT LIKE '%billing%'
+                )
+              )
+            LIMIT ?
+            """,
+            (ts, limit),
+        )
+        return [int(r["id"]) for r in rows]
 
     async def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -194,25 +284,12 @@ class HealthChecker:
                 self._queue.task_done()
 
     async def _recovery_loop(self) -> None:
-        """Only probe pending or cooldown-expired keys; leave healthy keys untouched."""
+        """Only probe pending or transient cooldown-expired keys; skip 402/credit keys and healthy keys."""
         while not self._stop_event.is_set():
             try:
                 await asyncio.sleep(30.0)
-                now = time.time()
-                due = self.db.fetch_all(
-                    """
-                    SELECT id FROM api_keys
-                    WHERE enabled = 1
-                      AND (
-                        status = 'pending'
-                        OR (status = 'cooldown' AND cooldown_until > 0 AND cooldown_until <= ?)
-                      )
-                    LIMIT 20
-                    """,
-                    (now,),
-                )
-                for row in due:
-                    self.enqueue(int(row["id"]))
+                for key_id in self.get_due_recovery_ids():
+                    self.enqueue(key_id)
             except asyncio.CancelledError:
                 return
             except Exception as exc:

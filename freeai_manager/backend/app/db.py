@@ -321,6 +321,10 @@ class Database:
                     now,
                 ),
             )
+            # One-time safe cleanup: disable paid live-discovered OpenRouter models so free pools stay free
+            conn.execute(
+                "UPDATE models SET enabled = 0 WHERE provider_id = 'openrouter' AND is_free = 0 AND source = 'live'"
+            )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         row = self.fetch_one("SELECT value FROM settings WHERE key = ?", (key,))

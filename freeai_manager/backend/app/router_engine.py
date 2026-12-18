@@ -14,9 +14,55 @@ import httpx
 from .catalog_service import CatalogService
 from .crypto import KeyVault
 from .db import Database
-from .health import HealthChecker
+from .health import HealthChecker, is_quota_or_payment_error
 
 logger = logging.getLogger(__name__)
+
+# Reliability tie-breaker for untested/equal free providers (keeps HuggingFace lower due to tight monthly credits)
+_PROVIDER_PRIORITY: dict[str, int] = {
+    "google_ai_studio": 0,
+    "groq": 1,
+    "cerebras": 2,
+    "mistral": 3,
+    "nvidia_nim": 4,
+    "openrouter": 5,
+    "github_models": 6,
+    "sambanova": 7,
+    "cohere": 8,
+    "cloudflare_ai": 9,
+    "chutes": 10,
+    "huggingface": 15,
+    "ollama": 16,
+    "litellm": 17,
+    "custom": 20,
+}
+
+
+def _diversify_candidates(candidates: list[Candidate]) -> list[Candidate]:
+    """Interleave candidates round-robin by provider so failover always tries distinct providers first."""
+    if len(candidates) <= 1:
+        return candidates
+    buckets: dict[str, list[Candidate]] = {}
+    order: list[str] = []
+    for cand in candidates:
+        if cand.provider_id not in buckets:
+            buckets[cand.provider_id] = []
+            order.append(cand.provider_id)
+        buckets[cand.provider_id].append(cand)
+
+    result: list[Candidate] = []
+    round_idx = 0
+    while True:
+        added = False
+        for pid in order:
+            bucket = buckets[pid]
+            if round_idx < len(bucket):
+                result.append(bucket[round_idx])
+                added = True
+        if not added:
+            break
+        round_idx += 1
+    return result
 
 
 @dataclass(slots=True)
@@ -322,7 +368,7 @@ class RouterEngine:
         catalog: CatalogService,
         health: HealthChecker,
         *,
-        max_failover_attempts: int = 6,
+        max_failover_attempts: int = 10,
     ) -> None:
         self.db = db
         self.vault = vault
@@ -539,18 +585,26 @@ class RouterEngine:
         def status_rank(s: str) -> int:
             return {"healthy": 0, "pending": 1, "cooldown": 2}.get(s, 3)
 
+        def prov_rank(pid: str) -> int:
+            return _PROVIDER_PRIORITY.get(pid, 18)
+
+        def free_rank(is_free: bool) -> int:
+            return 0 if is_free else 1
+
         if strategy == "round_robin":
-            candidates.sort(key=lambda c: (pref_rank.get(c.model_id, 999), status_rank(c.status), c.key_id))
+            candidates.sort(key=lambda c: (pref_rank.get(c.model_id, 999), free_rank(c.is_free), status_rank(c.status), prov_rank(c.provider_id), c.key_id))
             offset = self._rr_counter % len(candidates)
             self._rr_counter += 1
-            return candidates[offset:] + candidates[:offset]
+            return _diversify_candidates(candidates[offset:] + candidates[:offset])
 
         if strategy == "fastest":
             candidates.sort(
                 key=lambda c: (
                     pref_rank.get(c.model_id, 999),
+                    free_rank(c.is_free),
                     status_rank(c.status),
                     c.latency_ema_ms if c.latency_ema_ms > 0 else 1500.0,
+                    prov_rank(c.provider_id),
                     c.error_count,
                 )
             )
@@ -558,8 +612,10 @@ class RouterEngine:
             candidates.sort(
                 key=lambda c: (
                     pref_rank.get(c.model_id, 999),
+                    free_rank(c.is_free),
                     status_rank(c.status),
                     -c.context_window,
+                    prov_rank(c.provider_id),
                     c.error_count,
                 )
             )
@@ -567,8 +623,10 @@ class RouterEngine:
             candidates.sort(
                 key=lambda c: (
                     pref_rank.get(c.model_id, 999),
+                    free_rank(c.is_free),
                     status_rank(c.status),
                     c.error_count,
+                    prov_rank(c.provider_id),
                     c.latency_ema_ms if c.latency_ema_ms > 0 else 1500.0,
                 )
             )
@@ -577,13 +635,14 @@ class RouterEngine:
             candidates.sort(
                 key=lambda c: (
                     pref_rank.get(c.model_id, 999),
+                    free_rank(c.is_free),
                     status_rank(c.status),
-                    0 if c.is_free else 1,
                     c.error_count,
+                    prov_rank(c.provider_id),
                     c.latency_ema_ms if c.latency_ema_ms > 0 else 1200.0,
                 )
             )
-        return candidates
+        return _diversify_candidates(candidates)
 
     def _prepare_assistant_body(self, body: dict[str, Any], assistant: dict[str, Any] | None) -> dict[str, Any]:
         if not assistant:
@@ -640,10 +699,16 @@ class RouterEngine:
 
         last_err = "All candidate providers failed"
         last_status = 502
-        max_attempts = min(len(candidates), self.max_failover_attempts)
+        failed_key_ids: set[int] = set()
+        attempts_made = 0
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=60.0, write=15.0, pool=10.0)) as client:
-            for attempt, cand in enumerate(candidates[:max_attempts], start=1):
+            for cand in candidates:
+                if cand.key_id in failed_key_ids:
+                    continue
+                if attempts_made >= self.max_failover_attempts:
+                    break
+                attempts_made += 1
                 raw_key = self.vault.decrypt(cand.encrypted_key)
                 started = time.perf_counter()
                 try:
@@ -672,10 +737,23 @@ class RouterEngine:
                         err_text = resp.text[:300]
                         last_status = resp.status_code
                         last_err = f"{cand.provider_id}/{cand.model_id} HTTP {resp.status_code}: {err_text}"
-                        self.health.record_failure(cand.key_id, resp.status_code, err_text)
-                        if resp.status_code in (401, 403, 408, 429) or resp.status_code >= 500:
+                        if is_quota_or_payment_error(resp.status_code, err_text):
+                            self.health.record_failure(cand.key_id, 402, err_text)
+                            failed_key_ids.add(cand.key_id)
                             continue
-                        break
+                        if resp.status_code in (401, 403, 429):
+                            self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                            failed_key_ids.add(cand.key_id)
+                            continue
+                        if resp.status_code in (400, 404, 422):
+                            # Model-level incompatibility or deprecation — skip model without banning the key
+                            logger.debug("Skipping incompatible model %s", last_err)
+                            continue
+                        if resp.status_code == 408 or resp.status_code >= 500:
+                            self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                            failed_key_ids.add(cand.key_id)
+                            continue
+                        continue
 
                     raw_json = resp.json()
                     payload = (
@@ -699,7 +777,7 @@ class RouterEngine:
                         tokens_in=t_in,
                         tokens_out=t_out,
                         error_message="",
-                        attempts=attempt,
+                        attempts=attempts_made,
                     )
                     return RouteResult(
                         payload=payload,
@@ -708,13 +786,14 @@ class RouterEngine:
                         key_id=cand.key_id,
                         key_label=cand.key_label,
                         latency_ms=elapsed_ms,
-                        attempts=attempt,
+                        attempts=attempts_made,
                     )
                 except (httpx.TimeoutException, httpx.TransportError, ValueError) as exc:
                     elapsed_ms = (time.perf_counter() - started) * 1000.0
                     last_err = f"{cand.provider_id}/{cand.model_id} error: {exc}"
                     last_status = 504 if isinstance(exc, httpx.TimeoutException) else 502
                     self.health.record_failure(cand.key_id, last_status, str(exc))
+                    failed_key_ids.add(cand.key_id)
                     continue
 
         self._log_request(
@@ -728,9 +807,9 @@ class RouterEngine:
             tokens_in=0,
             tokens_out=0,
             error_message=last_err,
-            attempts=max_attempts,
+            attempts=attempts_made,
         )
-        raise RoutingError(last_err, status_code=last_status, attempts=max_attempts)
+        raise RoutingError(last_err, status_code=last_status, attempts=attempts_made)
 
     async def chat_completion_stream(self, body: dict[str, Any]) -> tuple[Candidate, AsyncIterator[bytes]]:
         """Open a streaming SSE chat completion with failover before the first chunk."""
@@ -747,11 +826,17 @@ class RouterEngine:
         if not candidates:
             raise RoutingError(f"No healthy provider keys available for '{raw_requested}'", status_code=503, attempts=0)
 
-        max_attempts = min(len(candidates), self.max_failover_attempts)
         last_err = "All streaming candidates failed"
         last_status = 502
+        failed_key_ids: set[int] = set()
+        attempts_made = 0
 
-        for attempt, cand in enumerate(candidates[:max_attempts], start=1):
+        for cand in candidates:
+            if cand.key_id in failed_key_ids:
+                continue
+            if attempts_made >= self.max_failover_attempts:
+                break
+            attempts_made += 1
             if cand.protocol == "anthropic":
                 # Fallback to non-stream translated SSE for Anthropic upstream to keep adapter tiny & reliable
                 try:
@@ -782,6 +867,7 @@ class RouterEngine:
                 except RoutingError as exc:
                     last_err = str(exc)
                     last_status = exc.status_code
+                    failed_key_ids.add(cand.key_id)
                     continue
 
             raw_key = self.vault.decrypt(cand.encrypted_key)
@@ -804,7 +890,14 @@ class RouterEngine:
                     err_text = err_bytes.decode("utf-8", errors="replace")[:300]
                     last_status = resp.status_code
                     last_err = f"{cand.provider_id}/{cand.model_id} HTTP {resp.status_code}: {err_text}"
-                    self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                    if is_quota_or_payment_error(resp.status_code, err_text):
+                        self.health.record_failure(cand.key_id, 402, err_text)
+                        failed_key_ids.add(cand.key_id)
+                    elif resp.status_code in (400, 404, 422):
+                        logger.debug("Skipping incompatible streaming model %s", last_err)
+                    else:
+                        self.health.record_failure(cand.key_id, resp.status_code, err_text)
+                        failed_key_ids.add(cand.key_id)
                     continue
 
                 async def _iter_sse(r: httpx.Response, c: httpx.AsyncClient, candidate: Candidate, t0: float, att: int) -> AsyncIterator[bytes]:
@@ -830,15 +923,16 @@ class RouterEngine:
                         await r.aclose()
                         await c.aclose()
 
-                return cand, _iter_sse(resp, client, cand, started, attempt)
+                return cand, _iter_sse(resp, client, cand, started, attempts_made)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 await client.aclose()
                 last_err = str(exc)
                 last_status = 504 if isinstance(exc, httpx.TimeoutException) else 502
                 self.health.record_failure(cand.key_id, last_status, str(exc))
+                failed_key_ids.add(cand.key_id)
                 continue
 
-        raise RoutingError(last_err, status_code=last_status, attempts=max_attempts)
+        raise RoutingError(last_err, status_code=last_status, attempts=attempts_made)
 
     async def embeddings(self, body: dict[str, Any]) -> RouteResult:
         request_id = secrets.token_hex(6)

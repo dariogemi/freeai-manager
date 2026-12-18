@@ -35,7 +35,7 @@ class Settings:
     default_gateway_api_key: str = ""
     probe_rate_per_provider_sec: float = 1.0
     max_probe_concurrency: int = 3
-    max_failover_attempts: int = 6
+    max_failover_attempts: int = 10
     ha_options: dict = field(default_factory=dict)
 
     @property
@@ -120,6 +120,6 @@ def load_settings() -> Settings:
         ).strip(),
         probe_rate_per_provider_sec=float(os.getenv("PROBE_RATE_PER_PROVIDER_SEC", "1.0")),
         max_probe_concurrency=int(os.getenv("MAX_PROBE_CONCURRENCY", "3")),
-        max_failover_attempts=int(os.getenv("MAX_FAILOVER_ATTEMPTS", "6")),
+        max_failover_attempts=int(os.getenv("MAX_FAILOVER_ATTEMPTS", "10")),
         ha_options=options,
     )

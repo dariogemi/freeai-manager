@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+- **Fixed `HTTP 402 Payment Required` aborting failover:** Router now transparently fails over on `402` (exhausted credits/balance) and `400`/`404`/`422` (model unavailable/incompatible), and skips any key that already failed with a key-level error during the same request.
+- **Prevented `/models` probe from resurrecting `402` keys:** Keys hitting payment/credit errors enter a 6-hour cooldown and are excluded from `GET /models` recovery probes. Probe latency no longer pollutes chat `latency_ema_ms` or `requests_ok`.
+- **Provider diversification & free-model priority:** Always prioritizes `is_free` models across every routing strategy (`balanced`, `fastest`, `smartest`, `most_reliable`, `round_robin`), interleaves failover round-robin across distinct providers, ranks reliable free providers ahead of tight-credit routers (like Hugging Face), and increases default `max_failover_attempts` to `10`.
+- **OpenRouter `:free`-only auto-enablement:** Live model discovery now only auto-enables zero-cost models when providers expose per-model pricing, and startup automatically disables previously discovered paid OpenRouter live models.
+- **Better non-standard `/models` handling:** Repeated `404` probes back off cleanly instead of retrying every 30s; strips Google `models/` prefixes and skips additional non-chat model families.
+
 ## 0.1.0 (Phase 1 MVP)
 - Multi-provider AI gateway with AES-256-GCM key vault and automatic failover (`429`, `5xx`, `401/403`, timeouts).
 - OpenAI-compatible (`/v1/chat/completions`, `/v1/models`, `/v1/embeddings`) and Anthropic-compatible (`/v1/messages`) proxy endpoints.

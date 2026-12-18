@@ -393,6 +393,11 @@ class CatalogService:
         provider_is_free = (provider or {}).get("tier") in ("free_permanent", "free_trial", "local")
         now = time.time()
         discovered = 0
+        skip_tokens = (
+            "whisper", "tts", "text-embedding", "embedding", "moderation",
+            "dall-e", "flux", "imagen", "veo", "aqa", "lyria", "audio",
+            "guard", "rerank", "sora", "realtime",
+        )
         with self.db.transaction() as conn:
             for item in raw_models:
                 if not isinstance(item, dict):
@@ -400,14 +405,17 @@ class CatalogService:
                 mid = str(item.get("id") or item.get("name") or "").strip()
                 if not mid:
                     continue
-                # Skip obvious non-chat embedding/moderation/tts/whisper models unless explicitly needed
+                if provider_id == "google_ai_studio" and mid.startswith("models/"):
+                    mid = mid.removeprefix("models/")
+                # Skip obvious non-chat embedding/moderation/tts/whisper/image-gen models
                 mid_low = mid.lower()
-                if any(skip in mid_low for skip in ("whisper", "tts-", "text-embedding", "embedding-", "moderation", "dall-e", "flux", "imagen")):
+                if any(skip in mid_low for skip in skip_tokens):
                     continue
 
                 meta = self.lookup_model_meta(provider_id, mid)
-                # OpenRouter returns live pricing directly
+                # OpenRouter returns live pricing directly — only auto-enable truly free models
                 pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else None
+                has_explicit_pricing = pricing is not None
                 if pricing is not None:
                     try:
                         is_free = float(pricing.get("prompt", 1)) == 0.0 and float(pricing.get("completion", 1)) == 0.0
@@ -415,6 +423,8 @@ class CatalogService:
                         is_free = mid_low.endswith(":free")
                 else:
                     is_free = bool(meta.get("is_free") or provider_is_free)
+
+                auto_enabled = 1 if (is_free or not has_explicit_pricing) else 0
 
                 arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
                 supports_vision = bool(meta.get("supports_vision")) or (
@@ -432,7 +442,7 @@ class CatalogService:
                         provider_id, model_id, display_name,
                         supports_vision, supports_tools, supports_json,
                         context_window, is_free, enabled, source, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'live', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)
                     ON CONFLICT(provider_id, model_id) DO UPDATE SET
                         display_name=excluded.display_name,
                         supports_vision=excluded.supports_vision,
@@ -440,6 +450,7 @@ class CatalogService:
                         supports_json=excluded.supports_json,
                         context_window=CASE WHEN excluded.context_window > 0 THEN excluded.context_window ELSE models.context_window END,
                         is_free=excluded.is_free,
+                        enabled=CASE WHEN excluded.provider_id = 'openrouter' AND excluded.is_free = 0 AND models.source = 'live' THEN 0 ELSE models.enabled END,
                         source='live',
                         updated_at=excluded.updated_at
                     """,
@@ -452,6 +463,7 @@ class CatalogService:
                         1 if supports_json else 0,
                         ctx,
                         1 if is_free else 0,
+                        auto_enabled,
                         now,
                     ),
                 )
