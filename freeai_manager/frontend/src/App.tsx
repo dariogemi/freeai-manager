@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  Bell,
   Bot,
+  Camera,
   KeyRound,
   Layers,
   MessageSquare,
@@ -17,9 +19,11 @@ import { ImportExportView } from './components/ImportExportView';
 import { PoolsModelsView } from './components/PoolsModelsView';
 import { AssistantsView } from './components/AssistantsView';
 import { PlaygroundView } from './components/PlaygroundView';
+import { CamerasView } from './components/CamerasView';
+import { AlertsWhatsAppView } from './components/AlertsWhatsAppView';
 import { SettingsView } from './components/SettingsView';
 
-type ViewKey = 'dashboard' | 'providers' | 'import' | 'pools' | 'assistants' | 'playground' | 'settings';
+type ViewKey = 'dashboard' | 'providers' | 'import' | 'pools' | 'assistants' | 'cameras' | 'alerts' | 'playground' | 'settings';
 
 export default function App() {
   const [view, setView] = useState<ViewKey>('dashboard');
@@ -36,6 +40,8 @@ export default function App() {
     { key: 'import', label: t(lang, 'importExport'), icon: UploadCloud },
     { key: 'pools', label: t(lang, 'pools'), icon: Layers },
     { key: 'assistants', label: t(lang, 'assistants'), icon: Bot },
+    { key: 'cameras', label: t(lang, 'cameras'), icon: Camera },
+    { key: 'alerts', label: t(lang, 'alertsWhatsapp'), icon: Bell },
     { key: 'playground', label: t(lang, 'playground'), icon: MessageSquare },
     { key: 'settings', label: t(lang, 'settings'), icon: Settings },
   ];
@@ -83,7 +89,7 @@ export default function App() {
         </nav>
 
         <div className="mt-auto hidden border-t border-slate-800 px-5 py-3 text-[11px] text-slate-500 lg:block">
-          Phase 2 coming: Frigate Cameras · Smart Alerts · WhatsApp Bridge
+          Frigate Vision · Smart Alerts · WhatsApp Bridge
         </div>
       </aside>
 
@@ -94,6 +100,8 @@ export default function App() {
           {view === 'import' && <ImportExportView lang={lang} />}
           {view === 'pools' && <PoolsModelsView lang={lang} />}
           {view === 'assistants' && <AssistantsView lang={lang} />}
+          {view === 'cameras' && <CamerasView lang={lang} />}
+          {view === 'alerts' && <AlertsWhatsAppView lang={lang} />}
           {view === 'playground' && <PlaygroundView lang={lang} />}
           {view === 'settings' && <SettingsView lang={lang} onLangChange={handleLangChange} />}
         </div>

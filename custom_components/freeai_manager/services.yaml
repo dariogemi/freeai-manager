@@ -1,0 +1,52 @@
+analyze_camera:
+  name: Analyze Camera Snapshot
+  description: Capture a snapshot from a Home Assistant or Frigate camera, analyze it via FreeAI Manager vision pool, log it to the Visual Timeline, and optionally dispatch smart alerts (including WhatsApp Bridge Studio).
+  fields:
+    camera_entity:
+      name: Camera Entity / Name
+      description: Home Assistant camera entity ID (e.g. camera.entrada_2) or Frigate camera name.
+      required: true
+      selector:
+        entity:
+          domain: camera
+    source_type:
+      name: Source Type
+      description: Use ha_camera for Home Assistant camera_proxy or frigate for Frigate snapshots.
+      default: ha_camera
+      selector:
+        select:
+          options:
+            - ha_camera
+            - frigate
+    prompt:
+      name: Custom Prompt
+      description: Optional instructions for the AI vision analyst.
+      selector:
+        text:
+          multiline: true
+    pool_slug:
+      name: Vision Pool
+      description: Routing pool to use (default auto:vision).
+      default: auto:vision
+      selector:
+        text:
+    min_severity:
+      name: Minimum Alert Severity
+      default: medium
+      selector:
+        select:
+          options:
+            - low
+            - medium
+            - high
+    alert_channel_ids:
+      name: Alert Channel IDs
+      description: Optional list of FreeAI Manager alert channel IDs (WhatsApp, HA Notify, Webhook).
+      selector:
+        object:
+    force_alert:
+      name: Force Alert
+      description: Send alerts even if severity or should_alert threshold is not met.
+      default: false
+      selector:
+        boolean:

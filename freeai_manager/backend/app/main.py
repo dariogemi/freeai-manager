@@ -21,7 +21,9 @@ from .migrator_freellmapi import FreeLLMAPIMigrator
 from .router_engine import RouterEngine
 from .routes_api import router as api_router
 from .routes_proxy import router as proxy_router
+from .vision_service import VisionAlertsService
 from .web_search import WebSearchService
+from .whatsapp_service import WhatsAppBridgeService
 
 
 def create_app(settings: Settings | None = None, *, enable_background_workers: bool = True) -> FastAPI:
@@ -57,6 +59,14 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
             web_search=web_search,
             max_failover_attempts=cfg.max_failover_attempts,
         )
+        whatsapp = WhatsAppBridgeService(db, vault, router_engine)
+        vision = VisionAlertsService(
+            db,
+            router_engine,
+            whatsapp,
+            cfg.data_dir / "snapshots",
+            max_concurrent_vision=int(db.get_setting("max_concurrent_vision", 2) or 2),
+        )
 
         app.state.settings = cfg
         app.state.db = db
@@ -67,6 +77,8 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
         app.state.migrator = migrator
         app.state.web_search = web_search
         app.state.router_engine = router_engine
+        app.state.whatsapp = whatsapp
+        app.state.vision = vision
 
         if cfg.config_path or cfg.config_json:
             res = importer.apply_declarative_config(
@@ -77,11 +89,15 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
 
         if enable_background_workers:
             await health.start()
+            await vision.start()
+            await whatsapp.start()
 
         try:
             yield
         finally:
             if enable_background_workers:
+                await whatsapp.stop()
+                await vision.stop()
                 await health.stop()
             db.close()
 

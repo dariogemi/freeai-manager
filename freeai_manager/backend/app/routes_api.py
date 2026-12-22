@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import secrets
@@ -9,6 +10,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 
 from . import __version__
 from .catalog_service import CatalogService
@@ -18,11 +20,18 @@ from .health import HealthChecker
 from .importer import ImporterService
 from .migrator_freellmapi import FreeLLMAPIMigrator
 from .router_engine import RouterEngine, RoutingError, compute_feasibility_score
+from .vision_service import VisionAlertsService
 from .web_search import WebSearchService
+from .whatsapp_service import WhatsAppBridgeService
 from .schemas import (
+    AlertChannelCreate,
+    AlertChannelUpdate,
+    AnalyzeCameraRequest,
     AssistantCreate,
     AssistantUpdate,
     AutoSelectPoolRequest,
+    CameraRuleCreate,
+    CameraRuleUpdate,
     EncryptedExportRequest,
     EncryptedImportRequest,
     ImportCommitRequest,
@@ -40,6 +49,8 @@ from .schemas import (
     SettingsUpdate,
     VerifyModelsRequest,
     WebSearchTestRequest,
+    WhatsAppInboundWebhook,
+    WhatsAppTestRequest,
 )
 
 router = APIRouter(tags=["api"])
@@ -967,7 +978,9 @@ async def get_settings(request: Request) -> dict[str, Any]:
     db: Database = request.app.state.db
     settings = db.get_all_settings()
     enc_ws_key = str(settings.pop("web_search_api_key_enc", "") or "")
+    enc_wa_key = str(settings.pop("whatsapp_api_key_enc", "") or "")
     settings["web_search_api_key_set"] = bool(enc_ws_key)
+    settings["whatsapp_api_key_set"] = bool(enc_wa_key)
     settings["share_import_dir"] = str(request.app.state.settings.share_import_dir)
     settings["catalog_version"] = request.app.state.catalog.version
     settings["version"] = __version__
@@ -982,9 +995,372 @@ async def update_settings(request: Request, body: SettingsUpdate) -> dict[str, A
     if "web_search_api_key" in updates:
         raw_ws = str(updates.pop("web_search_api_key") or "").strip()
         db.set_setting("web_search_api_key_enc", vault.encrypt(raw_ws) if raw_ws else "")
+    if "whatsapp_api_key" in updates:
+        raw_wa = str(updates.pop("whatsapp_api_key") or "").strip()
+        db.set_setting("whatsapp_api_key_enc", vault.encrypt(raw_wa) if raw_wa else "")
     for k, v in updates.items():
         db.set_setting(k, v)
     return await get_settings(request)
+
+
+def _row_to_camera_rule(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "source_type": str(row.get("source_type") or "frigate"),
+        "camera_entity": row["camera_entity"],
+        "frigate_camera": str(row.get("frigate_camera") or ""),
+        "frigate_label": str(row.get("frigate_label") or ""),
+        "frigate_zone": str(row.get("frigate_zone") or ""),
+        "prompt": str(row.get("prompt") or ""),
+        "pool_slug": str(row.get("pool_slug") or "auto:vision"),
+        "min_severity": str(row.get("min_severity") or "medium"),
+        "cooldown_sec": int(row.get("cooldown_sec") or 60),
+        "schedule_start": str(row.get("schedule_start") or ""),
+        "schedule_end": str(row.get("schedule_end") or ""),
+        "alert_channel_ids": json.loads(row.get("alert_channel_ids_json") or "[]"),
+        "last_triggered_at": float(row.get("last_triggered_at") or 0.0),
+        "enabled": bool(row.get("enabled", 1)),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _row_to_alert_channel(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "channel_type": row["channel_type"],
+        "config": json.loads(row.get("config_json") or "{}"),
+        "enabled": bool(row.get("enabled", 1)),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@router.get("/api/vision/cameras")
+async def list_vision_cameras(request: Request) -> dict[str, Any]:
+    vision: VisionAlertsService = request.app.state.vision
+    ha_cams = await vision.list_ha_cameras()
+    frigate_info = await vision.test_frigate()
+    return {
+        "ha_cameras": ha_cams,
+        "frigate": frigate_info,
+    }
+
+
+@router.post("/api/vision/frigate/test")
+async def test_frigate_connection(request: Request) -> dict[str, Any]:
+    vision: VisionAlertsService = request.app.state.vision
+    body = await request.json() if (await request.body()) else {}
+    return await vision.test_frigate(str(body.get("frigate_url") or ""))
+
+
+@router.get("/api/vision/rules")
+async def list_camera_rules(request: Request) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    return [_row_to_camera_rule(r) for r in db.fetch_all("SELECT * FROM camera_rules ORDER BY id DESC")]
+
+
+@router.post("/api/vision/rules", status_code=201)
+async def create_camera_rule(request: Request, body: CameraRuleCreate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    now = time.time()
+    rid = db.execute(
+        """
+        INSERT INTO camera_rules (
+            name, source_type, camera_entity, frigate_camera, frigate_label, frigate_zone,
+            prompt, pool_slug, min_severity, cooldown_sec, schedule_start, schedule_end,
+            alert_channel_ids_json, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            body.name.strip(),
+            body.source_type,
+            body.camera_entity.strip(),
+            body.frigate_camera.strip(),
+            body.frigate_label.strip().lower(),
+            body.frigate_zone.strip().lower(),
+            body.prompt.strip(),
+            body.pool_slug.strip() or "auto:vision",
+            body.min_severity,
+            body.cooldown_sec,
+            body.schedule_start.strip(),
+            body.schedule_end.strip(),
+            json.dumps(body.alert_channel_ids),
+            1 if body.enabled else 0,
+            now,
+            now,
+        ),
+    )
+    row = db.fetch_one("SELECT * FROM camera_rules WHERE id = ?", (rid,))
+    return _row_to_camera_rule(row) if row else {}
+
+
+@router.patch("/api/vision/rules/{rule_id}")
+async def update_camera_rule(request: Request, rule_id: int, body: CameraRuleUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM camera_rules WHERE id = ?", (rule_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Camera rule not found")
+    db.execute(
+        """
+        UPDATE camera_rules
+        SET name = ?, source_type = ?, camera_entity = ?, frigate_camera = ?, frigate_label = ?,
+            frigate_zone = ?, prompt = ?, pool_slug = ?, min_severity = ?, cooldown_sec = ?,
+            schedule_start = ?, schedule_end = ?, alert_channel_ids_json = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            body.name.strip() if body.name is not None else row["name"],
+            body.source_type if body.source_type is not None else str(row.get("source_type") or "frigate"),
+            body.camera_entity.strip() if body.camera_entity is not None else row["camera_entity"],
+            body.frigate_camera.strip() if body.frigate_camera is not None else str(row.get("frigate_camera") or ""),
+            body.frigate_label.strip().lower() if body.frigate_label is not None else str(row.get("frigate_label") or ""),
+            body.frigate_zone.strip().lower() if body.frigate_zone is not None else str(row.get("frigate_zone") or ""),
+            body.prompt.strip() if body.prompt is not None else str(row.get("prompt") or ""),
+            body.pool_slug.strip() if body.pool_slug is not None else str(row.get("pool_slug") or "auto:vision"),
+            body.min_severity if body.min_severity is not None else str(row.get("min_severity") or "medium"),
+            body.cooldown_sec if body.cooldown_sec is not None else int(row.get("cooldown_sec") or 60),
+            body.schedule_start.strip() if body.schedule_start is not None else str(row.get("schedule_start") or ""),
+            body.schedule_end.strip() if body.schedule_end is not None else str(row.get("schedule_end") or ""),
+            json.dumps(body.alert_channel_ids) if body.alert_channel_ids is not None else (row.get("alert_channel_ids_json") or "[]"),
+            int(body.enabled) if body.enabled is not None else row["enabled"],
+            time.time(),
+            rule_id,
+        ),
+    )
+    updated = db.fetch_one("SELECT * FROM camera_rules WHERE id = ?", (rule_id,))
+    return _row_to_camera_rule(updated) if updated else {}
+
+
+@router.delete("/api/vision/rules/{rule_id}")
+async def delete_camera_rule(request: Request, rule_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    if not db.fetch_one("SELECT id FROM camera_rules WHERE id = ?", (rule_id,)):
+        raise HTTPException(status_code=404, detail="Camera rule not found")
+    db.execute("DELETE FROM camera_rules WHERE id = ?", (rule_id,))
+    return {"deleted": True, "id": rule_id}
+
+
+@router.post("/api/vision/rules/{rule_id}/run")
+async def run_camera_rule_now(request: Request, rule_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    vision: VisionAlertsService = request.app.state.vision
+    row = db.fetch_one("SELECT * FROM camera_rules WHERE id = ?", (rule_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Camera rule not found")
+    source_type = str(row.get("source_type") or "frigate")
+    cam_ref = str(row.get("frigate_camera") or row["camera_entity"])
+    try:
+        raw_bytes = await vision.fetch_camera_snapshot(source_type, cam_ref)
+        return await vision.analyze_snapshot(
+            raw_bytes,
+            camera_name=cam_ref,
+            source_type=source_type,
+            prompt=str(row.get("prompt") or ""),
+            pool_slug=str(row.get("pool_slug") or "auto:vision"),
+            label=str(row.get("frigate_label") or ""),
+            rule_id=rule_id,
+            min_severity=str(row.get("min_severity") or "medium"),
+            alert_channel_ids=json.loads(row.get("alert_channel_ids_json") or "[]"),
+            force_alert=True,
+        )
+    except RoutingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Snapshot/analysis failed: {exc}")
+
+
+@router.post("/api/vision/analyze")
+async def analyze_camera_on_demand(request: Request, body: AnalyzeCameraRequest) -> dict[str, Any]:
+    vision: VisionAlertsService = request.app.state.vision
+    try:
+        if body.source_type == "upload" or body.image_data_url:
+            raw_url = body.image_data_url.strip()
+            if not raw_url:
+                raise HTTPException(status_code=400, detail="image_data_url is required for upload mode")
+            b64 = raw_url.split(",", 1)[1] if "," in raw_url else raw_url
+            raw_bytes = base64.b64decode(b64)
+            cam_name = body.camera_ref or "uploaded_image"
+        else:
+            if not body.camera_ref.strip():
+                raise HTTPException(status_code=400, detail="camera_ref is required")
+            raw_bytes = await vision.fetch_camera_snapshot(body.source_type, body.camera_ref.strip(), body.frigate_event_id)
+            cam_name = body.camera_ref.strip()
+
+        return await vision.analyze_snapshot(
+            raw_bytes,
+            camera_name=cam_name,
+            source_type=body.source_type,
+            prompt=body.prompt,
+            pool_slug=body.pool_slug,
+            frigate_event_id=body.frigate_event_id,
+            min_severity=body.min_severity,
+            alert_channel_ids=body.alert_channel_ids,
+            force_alert=body.force_alert,
+        )
+    except HTTPException:
+        raise
+    except RoutingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Vision analysis failed: {exc}")
+
+
+@router.get("/api/vision/timeline")
+async def list_vision_timeline(
+    request: Request,
+    camera: str = Query(default=""),
+    severity: str = Query(default=""),
+    alerts_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    clauses: list[str] = []
+    params: list[Any] = []
+    if camera:
+        clauses.append("camera_name = ?")
+        params.append(camera)
+    if severity:
+        clauses.append("severity = ?")
+        params.append(severity)
+    if alerts_only:
+        clauses.append("(should_alert = 1 OR alert_sent = 1)")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    rows = db.fetch_all(f"SELECT * FROM vision_events {where} ORDER BY created_at DESC LIMIT ?", tuple(params))
+    for r in rows:
+        r["should_alert"] = bool(r.get("should_alert"))
+        r["alert_sent"] = bool(r.get("alert_sent"))
+        r["objects"] = json.loads(r.get("objects_json") or "[]")
+    return rows
+
+
+@router.delete("/api/vision/timeline/{event_id}")
+async def delete_vision_event(request: Request, event_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    vision: VisionAlertsService = request.app.state.vision
+    row = db.fetch_one("SELECT snapshot_filename FROM vision_events WHERE id = ?", (event_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Event not found")
+    fname = str(row.get("snapshot_filename") or "")
+    if fname:
+        try:
+            p = vision.resolve_snapshot_path(fname)
+            if p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+    db.execute("DELETE FROM vision_events WHERE id = ?", (event_id,))
+    return {"deleted": True, "id": event_id}
+
+
+@router.get("/api/vision/snapshots/{filename}")
+async def serve_snapshot(request: Request, filename: str):
+    vision: VisionAlertsService = request.app.state.vision
+    try:
+        path = vision.resolve_snapshot_path(filename)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@router.get("/api/alerts/channels")
+async def list_alert_channels(request: Request) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    return [_row_to_alert_channel(r) for r in db.fetch_all("SELECT * FROM alert_channels ORDER BY id DESC")]
+
+
+@router.post("/api/alerts/channels", status_code=201)
+async def create_alert_channel(request: Request, body: AlertChannelCreate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    now = time.time()
+    cid = db.execute(
+        """
+        INSERT INTO alert_channels (name, channel_type, config_json, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (body.name.strip(), body.channel_type, json.dumps(body.config), 1 if body.enabled else 0, now, now),
+    )
+    row = db.fetch_one("SELECT * FROM alert_channels WHERE id = ?", (cid,))
+    return _row_to_alert_channel(row) if row else {}
+
+
+@router.patch("/api/alerts/channels/{channel_id}")
+async def update_alert_channel(request: Request, channel_id: int, body: AlertChannelUpdate) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    row = db.fetch_one("SELECT * FROM alert_channels WHERE id = ?", (channel_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="Alert channel not found")
+    db.execute(
+        """
+        UPDATE alert_channels
+        SET name = ?, channel_type = ?, config_json = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            body.name.strip() if body.name is not None else row["name"],
+            body.channel_type if body.channel_type is not None else row["channel_type"],
+            json.dumps(body.config) if body.config is not None else (row.get("config_json") or "{}"),
+            int(body.enabled) if body.enabled is not None else row["enabled"],
+            time.time(),
+            channel_id,
+        ),
+    )
+    updated = db.fetch_one("SELECT * FROM alert_channels WHERE id = ?", (channel_id,))
+    return _row_to_alert_channel(updated) if updated else {}
+
+
+@router.delete("/api/alerts/channels/{channel_id}")
+async def delete_alert_channel(request: Request, channel_id: int) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    if not db.fetch_one("SELECT id FROM alert_channels WHERE id = ?", (channel_id,)):
+        raise HTTPException(status_code=404, detail="Alert channel not found")
+    db.execute("DELETE FROM alert_channels WHERE id = ?", (channel_id,))
+    return {"deleted": True, "id": channel_id}
+
+
+@router.post("/api/alerts/channels/{channel_id}/test")
+async def test_alert_channel(request: Request, channel_id: int) -> dict[str, Any]:
+    vision: VisionAlertsService = request.app.state.vision
+    results = await vision.dispatch_alerts(
+        channel_ids=[channel_id],
+        title="FreeAI Manager Test Alert",
+        message="This alert channel is connected and working properly.",
+        severity="low",
+    )
+    if not results:
+        raise HTTPException(status_code=404, detail="Alert channel not found or disabled")
+    return results[0]
+
+
+@router.post("/api/whatsapp/test")
+async def test_whatsapp_bridge(request: Request, body: WhatsAppTestRequest) -> dict[str, Any]:
+    wa: WhatsAppBridgeService = request.app.state.whatsapp
+    return await wa.test_connection(
+        url_override=body.bridge_url,
+        api_key_override=body.api_key,
+        account_override=body.account_id,
+    )
+
+
+@router.get("/api/whatsapp/targets")
+async def list_whatsapp_targets(request: Request) -> dict[str, Any]:
+    wa: WhatsAppBridgeService = request.app.state.whatsapp
+    return await wa.list_targets()
+
+
+@router.post("/api/whatsapp/inbound")
+async def whatsapp_inbound_webhook(request: Request, body: WhatsAppInboundWebhook) -> dict[str, Any]:
+    wa: WhatsAppBridgeService = request.app.state.whatsapp
+    return await wa.handle_inbound_event(
+        body.model_dump(exclude={"dry_run", "force_enable"}),
+        dry_run=body.dry_run,
+        force_enable=body.force_enable,
+    )
 
 
 @router.post("/api/settings/generate-gateway-key")

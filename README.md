@@ -54,6 +54,8 @@ Stop juggling a dozen separate AI integrations, expiring free quotas, and brittl
 | **Anti-China (`WeChat` / `+86`) Default Filter** | ✅ (25 blocked) | ❌ | ❌ |
 | **100+ Key Bulk Import (JSON / CSV / `.env` / Folder)** | ✅ (4 modes) | ❌ | Config JSON only |
 | **Native HA `conversation` + `ai_task` (Vision/JSON)** | ✅ | Fragmented | ❌ |
+| **Frigate & Camera Vision Timeline + Alerts** | ✅ | Separate add-ons | ❌ |
+| **Native WhatsApp Bridge Studio Connector** | ✅ | Custom scripts | ❌ |
 | **Raspberry Pi 5 Passive-First Health Checks** | ✅ | N/A | Probes aggressively |
 
 ---
@@ -83,7 +85,7 @@ flowchart LR
         CONV["Assist & Voice Satellites\n(ConversationEntity)"]
         TASK["Automations & Vision\n(AITaskEntity)"]
         SENS["Diagnostic Sensors\n(/api/ha/bootstrap)"]
-        EXT["External Tools & Phase 2\nOpenCode · Frigate · WhatsApp Bridge"]
+        EXT["Connected Stack\nFrigate · WhatsApp Bridge\nHA Notify · Webhooks · OpenCode"]
     end
 
     FREE --> GW
@@ -180,18 +182,19 @@ Click the badge below, or open **HACS → ⋮ → Custom repositories** and add 
 3. It auto-detects `http://local-freeai-manager:8099` and immediately exposes:
    - **`conversation.*`** entities for every assistant created in the UI (ready for Assist & voice satellites)
    - **`ai_task.*`** entity with structured JSON and camera image attachment support
+   - **`freeai_manager.analyze_camera`** service action to analyze camera snapshots from automations with optional structured response
    - **5 diagnostic sensors** (active, healthy, cooldown keys, 24h requests, average latency)
 
 ---
 
-## Companion Ecosystem & Phase 2 Roadmap
+## Companion Ecosystem & Phase 2 Features (Shipped in `v0.4.0`)
 
-FreeAI Manager is designed to pair natively with the rest of your Home Assistant stack:
+FreeAI Manager pairs natively with the rest of your Home Assistant stack:
 
-- **[WhatsApp Bridge Studio](https://github.com/dariogemi/ha-whatsapp-bridge-app)** *(coming in Phase 2)*: Send AI-analyzed camera alerts with snapshots straight to WhatsApp chats/groups, and talk to your Home Assistant assistant via text, voice notes, or photos with sender allowlists and safety confirmations.
-- **Frigate & Camera Vision Rules** *(Phase 2)*: MQTT/API event listener with Pillow resizing, concurrency cap for Pi 5, cooldowns, and searchable timeline.
-- **Smart Alerts Engine** *(Phase 2)*: Presence-, schedule-, and severity-aware routing to HA Notify, TTS, and WhatsApp.
-- **Unified STT / TTS** *(Phase 2)*: Centralize audio transcription for voice notes and local/cloud speech synthesis.
+- **[WhatsApp Bridge Studio](https://github.com/dariogemi/ha-whatsapp-bridge-app)** *(shipped in `v0.4.0`)*: Send AI-analyzed camera alerts with resized snapshots straight to WhatsApp chats/groups, and chat with your Home Assistant assistant via an allowlisted `!ai` multimodal bot (text and images).
+- **Frigate & Camera Vision Rules** *(shipped in `v0.4.0`)*: Auto-discovers HA `camera.*` entities and Frigate cameras, polls Frigate events with deduplication, resizes frames with Pillow (`1024px` max), enforces Pi 5 concurrency/cooldown/schedule limits, and stores a filterable Visual Timeline.
+- **Smart Alerts Engine** *(shipped in `v0.4.0`)*: Severity-, schedule-, and cooldown-aware routing to WhatsApp, Home Assistant Notify (`persistent_notification` / `notify.*`), and Webhooks.
+- **Unified STT / TTS** *(roadmap)*: Centralize audio transcription for voice notes and local/cloud speech synthesis.
 
 ---
 

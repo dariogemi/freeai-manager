@@ -1,13 +1,17 @@
 import type {
+  AlertChannel,
   ApiKeyRow,
   AppSettings,
   Assistant,
+  CameraRule,
   CatalogResponse,
   DashboardData,
   ImportPreviewResponse,
   ModelRow,
   Pool,
   PoolCandidate,
+  VisionEvent,
+  WhatsAppTarget,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -167,7 +171,66 @@ export const api = {
     ),
 
   getSettings: () => request<AppSettings>('api/settings'),
-  updateSettings: (payload: Partial<AppSettings> & { web_search_api_key?: string }) =>
+  updateSettings: (payload: Partial<AppSettings> & { web_search_api_key?: string; whatsapp_api_key?: string }) =>
     request<AppSettings>('api/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
   generateGatewayKey: () => request<{ gateway_api_key: string }>('api/settings/generate-gateway-key', { method: 'POST' }),
+
+  // Phase 2: Vision / Frigate / Timeline
+  listVisionCameras: () =>
+    request<{
+      ha_cameras: Array<{ entity_id: string; name: string; state: string }>;
+      frigate: { ok: boolean; frigate_url?: string; version?: string; cameras?: string[]; error?: string };
+    }>('api/vision/cameras'),
+  testFrigate: (frigate_url = '') =>
+    request<{ ok: boolean; frigate_url?: string; version?: string; cameras?: string[]; error?: string }>('api/vision/frigate/test', {
+      method: 'POST',
+      body: JSON.stringify({ frigate_url }),
+    }),
+  listCameraRules: () => request<CameraRule[]>('api/vision/rules'),
+  createCameraRule: (payload: Partial<CameraRule> & { name: string }) =>
+    request<CameraRule>('api/vision/rules', { method: 'POST', body: JSON.stringify(payload) }),
+  updateCameraRule: (id: number, payload: Partial<CameraRule>) =>
+    request<CameraRule>(`api/vision/rules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteCameraRule: (id: number) => request<{ deleted: boolean }>(`api/vision/rules/${id}`, { method: 'DELETE' }),
+  runCameraRule: (id: number) => request<VisionEvent>(`api/vision/rules/${id}/run`, { method: 'POST' }),
+  analyzeCamera: (payload: {
+    source_type: 'frigate' | 'ha_camera' | 'upload';
+    camera_ref?: string;
+    image_data_url?: string;
+    prompt?: string;
+    pool_slug?: string;
+    min_severity?: 'low' | 'medium' | 'high';
+    alert_channel_ids?: number[];
+    force_alert?: boolean;
+  }) => request<VisionEvent>('api/vision/analyze', { method: 'POST', body: JSON.stringify(payload) }),
+  listVisionTimeline: (params: { alerts_only?: boolean; severity?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.alerts_only) q.set('alerts_only', 'true');
+    if (params.severity) q.set('severity', params.severity);
+    q.set('limit', String(params.limit || 60));
+    return request<VisionEvent[]>(`api/vision/timeline?${q.toString()}`);
+  },
+  deleteVisionEvent: (id: number) => request<{ deleted: boolean }>(`api/vision/timeline/${id}`, { method: 'DELETE' }),
+
+  // Phase 2: Alerts & WhatsApp Bridge Studio
+  listAlertChannels: () => request<AlertChannel[]>('api/alerts/channels'),
+  createAlertChannel: (payload: Partial<AlertChannel> & { name: string; channel_type: AlertChannel['channel_type'] }) =>
+    request<AlertChannel>('api/alerts/channels', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAlertChannel: (id: number, payload: Partial<AlertChannel>) =>
+    request<AlertChannel>(`api/alerts/channels/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteAlertChannel: (id: number) => request<{ deleted: boolean }>(`api/alerts/channels/${id}`, { method: 'DELETE' }),
+  testAlertChannel: (id: number) =>
+    request<{ ok: boolean; error?: string; name?: string }>(`api/alerts/channels/${id}/test`, { method: 'POST' }),
+  testWhatsApp: (payload: { bridge_url?: string; api_key?: string; account_id?: string }) =>
+    request<{ ok: boolean; bridge_url: string; connected?: boolean; error?: string }>('api/whatsapp/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listWhatsAppTargets: () =>
+    request<{ groups: WhatsAppTarget[]; chats: WhatsAppTarget[]; warnings: string[] }>('api/whatsapp/targets'),
+  simulateWhatsAppInbound: (payload: { sender: string; chat_jid: string; message: string; dry_run?: boolean; force_enable?: boolean }) =>
+    request<{ handled: boolean; reason?: string; reply?: string; model_target?: string }>('api/whatsapp/inbound', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

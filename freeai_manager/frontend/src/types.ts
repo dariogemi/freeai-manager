@@ -246,7 +246,72 @@ export interface AppSettings {
   web_search_searxng_url: string;
   web_search_api_key_set: boolean;
   web_search_max_results: number;
+  frigate_url: string;
+  frigate_poll_enabled: boolean;
+  frigate_poll_interval_sec: number;
+  ha_base_url: string;
+  whatsapp_bridge_url: string;
+  whatsapp_api_key_set: boolean;
+  whatsapp_account_id: string;
+  whatsapp_bot_enabled: boolean;
+  whatsapp_bot_assistant_slug: string;
+  whatsapp_bot_allowed_senders: string[];
+  whatsapp_bot_prefix: string;
+  snapshot_max_width: number;
+  snapshot_max_files: number;
   share_import_dir: string;
   catalog_version: string;
   version: string;
+}
+
+export interface CameraRule {
+  id: number;
+  name: string;
+  source_type: 'frigate' | 'ha_camera';
+  camera_entity: string;
+  frigate_camera: string;
+  frigate_label: string;
+  frigate_zone: string;
+  prompt: string;
+  pool_slug: string;
+  min_severity: 'low' | 'medium' | 'high';
+  cooldown_sec: number;
+  schedule_start: string;
+  schedule_end: string;
+  alert_channel_ids: number[];
+  last_triggered_at: number;
+  enabled: boolean;
+}
+
+export interface VisionEvent {
+  id: number;
+  camera_name: string;
+  source_type: string;
+  frigate_event_id: string;
+  label: string;
+  title: string;
+  summary: string;
+  severity: 'low' | 'medium' | 'high';
+  should_alert: boolean;
+  alert_sent: boolean;
+  objects: string[];
+  snapshot_filename: string;
+  provider_id: string;
+  model_id: string;
+  latency_ms: number;
+  created_at: number;
+}
+
+export interface AlertChannel {
+  id: number;
+  name: string;
+  channel_type: 'whatsapp' | 'ha_notify' | 'webhook';
+  config: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface WhatsAppTarget {
+  id: string;
+  name: string;
+  type: 'group_id' | 'number';
 }

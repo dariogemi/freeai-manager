@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (Phase 2)
+- **Frigate & HA Camera Vision Rules:** Auto-discover Home Assistant `camera.*` entities and Frigate cameras (`homeassistant_api: true`), configure rules with camera/label/zone filters, schedules (including overnight wrap-around), minimum severity, and cooldowns, plus an async Frigate `/api/events` poller with event deduplication.
+- **Pi 5-Friendly Snapshot Pipeline & Visual Timeline:** Automatically resize snapshots to `max_width` (default `1024px`) JPEG via Pillow, enforce disk retention caps (`snapshot_max_files`), bound concurrent vision analyses with a semaphore, analyze frames into structured JSON (`title`, `summary`, `severity`, `should_alert`, `objects`), and browse/filter events in the new **Cameras & Timeline** tab with safe snapshot serving.
+- **Smart Alert Channels:** Create and test alert channels for **WhatsApp Bridge Studio**, **Home Assistant Notify** (`persistent_notification` or `notify.*`), and **Webhooks**, routed with severity, schedule, and cooldown checks.
+- **Native WhatsApp Bridge Studio Connector:** Seamless integration with `dariogemi/ha-whatsapp-bridge-app` (`GET /api/groups`, `GET /api/chats`, `POST /api/send` with `media_base64` snapshots, `POST /api/ha-send` text replies, optional WebSocket listener `/api/ws`, and `POST /api/whatsapp/inbound` webhook). Includes an allowlist-protected inbound multimodal AI bot (`!ai` prefix, safe-by-default reject-all when allowlist is empty) and encrypted API key storage.
+- **HACS `freeai_manager.analyze_camera` Action:** Call camera vision analysis directly from Home Assistant automations and scripts with optional response data (`services.yaml`).
+
 ## 0.3.0
 - **Direct 1-Click FreeLLMAPI Migrator:** Connect straight to a running FreeLLMAPI instance (`POST /api/migrate/freellmapi/preview` & `/commit`) to resolve real provider `baseUrl`s (including non-standard platforms like `agnes`/`anyapi`), skip unhealthy/402 keys, block `china_gated` platforms, pair exported JSON if keys are masked, and auto-create detected `auto:*` profiles as Pools.
 - **Smart Prompt Router (Classifier + Contextual Bandit):** Lightweight `<1 ms` classifier (`vision`, `json_task`, `voice_fast`, `coding_reasoning`, `general`) combined with per-category UCB1 bandit stats (`model_bandit_stats`) so `auto` automatically picks fast models for voice/HA commands and smarter high-context models for coding/reasoning.

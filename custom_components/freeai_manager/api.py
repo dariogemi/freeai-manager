@@ -69,3 +69,23 @@ class FreeAIManagerClient:
                 return await resp.json()
         except aiohttp.ClientError as err:
             raise FreeAIManagerError(f"Chat completion request error: {err}") from err
+
+    async def async_analyze_camera(
+        self,
+        payload: dict[str, Any],
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/api/vision/analyze"
+        try:
+            async with self._session.post(
+                url,
+                headers=self._headers(),
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if resp.status >= 400:
+                    text = await resp.text()
+                    raise FreeAIManagerError(f"Camera analysis failed (HTTP {resp.status}): {text[:300]}")
+                return await resp.json()
+        except aiohttp.ClientError as err:
+            raise FreeAIManagerError(f"Camera analysis request error: {err}") from err

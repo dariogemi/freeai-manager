@@ -200,6 +200,88 @@ class WebSearchTestRequest(BaseModel):
     max_results: int | None = Field(default=None, ge=1, le=10)
 
 
+CameraSourceType = Literal["frigate", "ha_camera"]
+SeverityType = Literal["low", "medium", "high"]
+AlertChannelType = Literal["whatsapp", "ha_notify", "webhook"]
+
+
+class CameraRuleCreate(BaseModel):
+    name: str
+    source_type: CameraSourceType = "frigate"
+    camera_entity: str = ""
+    frigate_camera: str = ""
+    frigate_label: str = ""
+    frigate_zone: str = ""
+    prompt: str = ""
+    pool_slug: str = "auto:vision"
+    min_severity: SeverityType = "medium"
+    cooldown_sec: int = Field(default=60, ge=0, le=86400)
+    schedule_start: str = ""
+    schedule_end: str = ""
+    alert_channel_ids: list[int] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class CameraRuleUpdate(BaseModel):
+    name: str | None = None
+    source_type: CameraSourceType | None = None
+    camera_entity: str | None = None
+    frigate_camera: str | None = None
+    frigate_label: str | None = None
+    frigate_zone: str | None = None
+    prompt: str | None = None
+    pool_slug: str | None = None
+    min_severity: SeverityType | None = None
+    cooldown_sec: int | None = Field(default=None, ge=0, le=86400)
+    schedule_start: str | None = None
+    schedule_end: str | None = None
+    alert_channel_ids: list[int] | None = None
+    enabled: bool | None = None
+
+
+class AnalyzeCameraRequest(BaseModel):
+    source_type: Literal["frigate", "ha_camera", "upload"] = "ha_camera"
+    camera_ref: str = ""
+    frigate_event_id: str = ""
+    image_data_url: str = ""
+    prompt: str = ""
+    pool_slug: str = "auto:vision"
+    min_severity: SeverityType = "low"
+    alert_channel_ids: list[int] = Field(default_factory=list)
+    force_alert: bool = False
+
+
+class AlertChannelCreate(BaseModel):
+    name: str
+    channel_type: AlertChannelType
+    config: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class AlertChannelUpdate(BaseModel):
+    name: str | None = None
+    channel_type: AlertChannelType | None = None
+    config: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class WhatsAppTestRequest(BaseModel):
+    bridge_url: str = ""
+    api_key: str = ""
+    account_id: str = ""
+
+
+class WhatsAppInboundWebhook(BaseModel):
+    sender: str = ""
+    chat_jid: str = ""
+    message: str = ""
+    media_id: str = ""
+    media_base64: str = ""
+    from_me: bool = False
+    dry_run: bool = False
+    force_enable: bool = False
+
+
 class SettingsUpdate(BaseModel):
     hide_china_gated: bool | None = None
     retention_days: int | None = Field(default=None, ge=1, le=365)
@@ -212,3 +294,16 @@ class SettingsUpdate(BaseModel):
     web_search_searxng_url: str | None = None
     web_search_api_key: str | None = None
     web_search_max_results: int | None = Field(default=None, ge=1, le=10)
+    frigate_url: str | None = None
+    frigate_poll_enabled: bool | None = None
+    frigate_poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
+    ha_base_url: str | None = None
+    whatsapp_bridge_url: str | None = None
+    whatsapp_api_key: str | None = None
+    whatsapp_account_id: str | None = None
+    whatsapp_bot_enabled: bool | None = None
+    whatsapp_bot_assistant_slug: str | None = None
+    whatsapp_bot_allowed_senders: list[str] | None = None
+    whatsapp_bot_prefix: str | None = None
+    snapshot_max_width: int | None = Field(default=None, ge=320, le=1920)
+    snapshot_max_files: int | None = Field(default=None, ge=20, le=5000)

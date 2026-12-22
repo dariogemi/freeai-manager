@@ -141,26 +141,56 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
--- Phase 2 additive tables (camera vision rules & smart alert channels)
+-- Phase 2 tables (camera vision rules, visual timeline & smart alert channels)
 CREATE TABLE IF NOT EXISTS camera_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     camera_entity TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'frigate',
+    frigate_camera TEXT NOT NULL DEFAULT '',
     frigate_label TEXT NOT NULL DEFAULT '',
+    frigate_zone TEXT NOT NULL DEFAULT '',
     prompt TEXT NOT NULL DEFAULT '',
     pool_slug TEXT NOT NULL DEFAULT 'auto:vision',
+    min_severity TEXT NOT NULL DEFAULT 'medium',
     cooldown_sec INTEGER NOT NULL DEFAULT 60,
-    enabled INTEGER NOT NULL DEFAULT 0,
+    schedule_start TEXT NOT NULL DEFAULT '',
+    schedule_end TEXT NOT NULL DEFAULT '',
+    alert_channel_ids_json TEXT NOT NULL DEFAULT '[]',
+    last_triggered_at REAL NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS vision_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id INTEGER,
+    source_type TEXT NOT NULL DEFAULT 'manual',
+    camera_name TEXT NOT NULL,
+    frigate_event_id TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'low',
+    should_alert INTEGER NOT NULL DEFAULT 0,
+    alert_sent INTEGER NOT NULL DEFAULT 0,
+    objects_json TEXT NOT NULL DEFAULT '[]',
+    snapshot_filename TEXT NOT NULL DEFAULT '',
+    provider_id TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    latency_ms REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vision_events_created_at ON vision_events(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS alert_channels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     channel_type TEXT NOT NULL,
     config_json TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -285,6 +315,16 @@ class Database:
                 ("prompt_category", "TEXT NOT NULL DEFAULT ''"),
                 ("web_search_used", "INTEGER NOT NULL DEFAULT 0"),
             ],
+            "camera_rules": [
+                ("source_type", "TEXT NOT NULL DEFAULT 'frigate'"),
+                ("frigate_camera", "TEXT NOT NULL DEFAULT ''"),
+                ("frigate_zone", "TEXT NOT NULL DEFAULT ''"),
+                ("min_severity", "TEXT NOT NULL DEFAULT 'medium'"),
+                ("schedule_start", "TEXT NOT NULL DEFAULT ''"),
+                ("schedule_end", "TEXT NOT NULL DEFAULT ''"),
+                ("alert_channel_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("last_triggered_at", "REAL NOT NULL DEFAULT 0"),
+            ],
         }
         for table, columns in migrations.items():
             existing = {
@@ -345,6 +385,19 @@ class Database:
             "web_search_searxng_url": "",
             "web_search_api_key_enc": "",
             "web_search_max_results": 5,
+            "frigate_url": "http://ccab4aaf-frigate:5000",
+            "frigate_poll_enabled": False,
+            "frigate_poll_interval_sec": 15,
+            "ha_base_url": "http://supervisor/core",
+            "whatsapp_bridge_url": "http://53921abc-whatsapp-bridge:8765",
+            "whatsapp_api_key_enc": "",
+            "whatsapp_account_id": "default",
+            "whatsapp_bot_enabled": False,
+            "whatsapp_bot_assistant_slug": "home_assistant",
+            "whatsapp_bot_allowed_senders": [],
+            "whatsapp_bot_prefix": "!ai",
+            "snapshot_max_width": 1024,
+            "snapshot_max_files": 300,
         }
         with self.transaction() as conn:
             for k, v in default_settings.items():

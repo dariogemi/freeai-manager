@@ -1,5 +1,5 @@
 name: FreeAI Manager
-version: "0.3.0"
+version: "0.4.0"
 slug: freeai_manager
 description: Unified multi-provider AI gateway (free, paid & local) with bulk key import, anti-China filtering, routing pools, and Home Assistant Assist/AI Task hub.
 url: https://github.com/dariogemi/freeai-manager
@@ -12,6 +12,7 @@ startup: application
 boot: auto
 ingress: true
 ingress_port: 8099
+homeassistant_api: true
 panel_icon: mdi:robot-excited
 panel_title: FreeAI Manager
 ports:
