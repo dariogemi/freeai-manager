@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.1
+- **Fixed blank white screen after Ingress updates:** Serve `index.html` with strict `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` headers (plus HTML meta directives and dark fallback body styling) so browsers never load stale HTML referencing deleted Vite hashed CSS/JS assets after upgrading the add-on.
+
 ## 0.4.0 (Phase 2)
 - **Frigate & HA Camera Vision Rules:** Auto-discover Home Assistant `camera.*` entities and Frigate cameras (`homeassistant_api: true`), configure rules with camera/label/zone filters, schedules (including overnight wrap-around), minimum severity, and cooldowns, plus an async Frigate `/api/events` poller with event deduplication.
 - **Pi 5-Friendly Snapshot Pipeline & Visual Timeline:** Automatically resize snapshots to `max_width` (default `1024px`) JPEG via Pillow, enforce disk retention caps (`snapshot_max_files`), bound concurrent vision analyses with a semaphore, analyze frames into structured JSON (`title`, `summary`, `severity`, `should_alert`, `objects`), and browse/filter events in the new **Cameras & Timeline** tab with safe snapshot serving.

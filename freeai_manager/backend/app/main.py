@@ -26,6 +26,13 @@ from .web_search import WebSearchService
 from .whatsapp_service import WhatsAppBridgeService
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 def create_app(settings: Settings | None = None, *, enable_background_workers: bool = True) -> FastAPI:
     cfg = settings or load_settings()
     logging.basicConfig(
@@ -119,7 +126,7 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
 
         @app.get("/", include_in_schema=False)
         async def serve_index() -> FileResponse:
-            return FileResponse(static_dir / "index.html")
+            return FileResponse(static_dir / "index.html", headers=_NO_CACHE_HEADERS)
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str):
@@ -132,7 +139,7 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
                     return FileResponse(candidate)
             except ValueError:
                 pass
-            return FileResponse(static_dir / "index.html")
+            return FileResponse(static_dir / "index.html", headers=_NO_CACHE_HEADERS)
     else:
         @app.get("/", include_in_schema=False)
         async def serve_fallback() -> dict[str, str]:

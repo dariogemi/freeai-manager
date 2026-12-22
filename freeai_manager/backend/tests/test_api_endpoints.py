@@ -68,3 +68,23 @@ def test_gateway_auth_enforcement(client) -> None:
     assert client.get("/v1/models").status_code == 401
     assert client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/v1/models", headers={"Authorization": f"Bearer {gw_key}"}).status_code == 200
+
+
+def test_index_html_served_with_no_cache_headers(tmp_settings) -> None:
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    tmp_settings.static_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_settings.static_dir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+
+    app = create_app(tmp_settings, enable_background_workers=False)
+    with TestClient(app) as c:
+        res = c.get("/")
+        assert res.status_code == 200
+        cc = res.headers.get("cache-control", "").lower()
+        assert "no-store" in cc
+        assert "no-cache" in cc
+        assert res.headers.get("pragma", "").lower() == "no-cache"
+        spa_res = c.get("/some/ingress/route")
+        assert spa_res.status_code == 200
+        assert "no-store" in spa_res.headers.get("cache-control", "").lower()
