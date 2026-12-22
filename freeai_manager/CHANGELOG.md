@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+- **Direct 1-Click FreeLLMAPI Migrator:** Connect straight to a running FreeLLMAPI instance (`POST /api/migrate/freellmapi/preview` & `/commit`) to resolve real provider `baseUrl`s (including non-standard platforms like `agnes`/`anyapi`), skip unhealthy/402 keys, block `china_gated` platforms, pair exported JSON if keys are masked, and auto-create detected `auto:*` profiles as Pools.
+- **Smart Prompt Router (Classifier + Contextual Bandit):** Lightweight `<1 ms` classifier (`vision`, `json_task`, `voice_fast`, `coding_reasoning`, `general`) combined with per-category UCB1 bandit stats (`model_bandit_stats`) so `auto` automatically picks fast models for voice/HA commands and smarter high-context models for coding/reasoning.
+- **Built-in Web Search Grounding:** Free keyless **DuckDuckGo** search out of the box plus optional **SearXNG**, **Brave Search**, and **Tavily** support, configurable per Pool, Assistant, and Playground (`off` / `auto` / `always`). Smart `auto` mode skips local Home Assistant device commands and triggers automatically for fresh news, weather, prices, and web questions — returning clickable source links in Playground.
+
 ## 0.2.0
 - **Smart Model Set Builder (FreeLLMAPI-style):** Configure every pool with **Min Context (Tokens)** (`32K+` to `1M+`), **Max Speed (Latency)**, **Capabilities** (`Vision`, `Tools`, `JSON`, `Free Only`), **Feasibility** (`Verified Only`, `Min Success Rate`), **Provider Include / Exclude** chips, and **Lock to Selected Set Only** (`strict_models`).
 - **Live Feasibility Verifier (`POST /api/models/verify-batch`):** 1-click tiny real chat probes across providers to mark working models as `verified` with real latency, quarantine dead `404`/`410` models, and put exhausted `402` keys in cooldown.

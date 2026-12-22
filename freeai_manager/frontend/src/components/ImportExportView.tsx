@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FileUp, FolderOpen, HardDrive, Lock, ShieldAlert, UploadCloud } from 'lucide-react';
+import { Download, FileUp, FolderOpen, HardDrive, Lock, ShieldAlert, UploadCloud, Zap } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
 import type { ImportPreviewResponse, Lang, ProviderInfo } from '../types';
 
 export function ImportExportView({ lang }: { lang: Lang }) {
-  const [tab, setTab] = useState<'paste' | 'files' | 'folder' | 'share'>('paste');
+  const [tab, setTab] = useState<'live' | 'paste' | 'files' | 'folder' | 'share'>('live');
+  const [liveUrl, setLiveUrl] = useState('http://192.168.1.253:3001');
+  const [liveEmail, setLiveEmail] = useState('');
+  const [livePassword, setLivePassword] = useState('');
+  const [liveToken, setLiveToken] = useState('');
+  const [livePairedJson, setLivePairedJson] = useState('');
+  const [onlyHealthy, setOnlyHealthy] = useState(true);
+  const [importProfiles, setImportProfiles] = useState(true);
   const [rawContent, setRawContent] = useState('');
   const [defaultProvider, setDefaultProvider] = useState('');
   const [subdir, setSubdir] = useState('');
@@ -33,6 +40,31 @@ export function ImportExportView({ lang }: { lang: Lang }) {
     a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handlePreviewLive = async () => {
+    setBusy(true);
+    setStatusMsg('');
+    try {
+      const res = await api.migrateFreeLLMAPIPreview({
+        base_url: liveUrl.trim(),
+        email: liveEmail.trim(),
+        password: livePassword,
+        bearer_token: liveToken.trim(),
+        exported_json: livePairedJson.trim(),
+        only_healthy: onlyHealthy,
+        import_profiles: importProfiles,
+      });
+      setPreview(res);
+      setOverrides({});
+      if (res.warnings?.length) {
+        setStatusMsg(res.warnings.join(' · '));
+      }
+    } catch (e) {
+      setStatusMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handlePreviewPaste = async () => {
@@ -97,17 +129,30 @@ export function ImportExportView({ lang }: { lang: Lang }) {
     setBusy(true);
     setStatusMsg('');
     try {
-      const res = await api.commitImport({
-        preview_token: preview.preview_token,
-        provider_overrides: overrides,
-        delete_scanned_files: tab === 'share' ? deleteAfter : false,
-        validate_after_import: validateAfter,
-      });
-      setStatusMsg(
-        `Imported ${res.imported} keys (skipped ${res.skipped}, queued ${res.queued_for_validation} for validation, deleted ${res.deleted_files} files).`,
-      );
+      if (tab === 'live') {
+        const res = await api.migrateFreeLLMAPICommit({
+          preview_token: preview.preview_token,
+          provider_overrides: overrides,
+          validate_after_import: validateAfter,
+          create_profiles: importProfiles ? preview.detected_profiles || [] : [],
+        });
+        setStatusMsg(
+          `Migrated ${res.imported} keys & created ${res.created_pools} pools (skipped ${res.skipped}, queued ${res.queued_for_validation} for validation).`,
+        );
+      } else {
+        const res = await api.commitImport({
+          preview_token: preview.preview_token,
+          provider_overrides: overrides,
+          delete_scanned_files: tab === 'share' ? deleteAfter : false,
+          validate_after_import: validateAfter,
+        });
+        setStatusMsg(
+          `Imported ${res.imported} keys (skipped ${res.skipped}, queued ${res.queued_for_validation} for validation, deleted ${res.deleted_files} files).`,
+        );
+      }
       setPreview(null);
       setRawContent('');
+      setLivePairedJson('');
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -148,6 +193,7 @@ export function ImportExportView({ lang }: { lang: Lang }) {
       <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
         <div className="mb-4 flex flex-wrap gap-2 border-b border-slate-800 pb-3">
           {([
+            ['live', t(lang, 'liveMigrateTab'), Zap],
             ['paste', t(lang, 'pasteTab'), UploadCloud],
             ['files', t(lang, 'filesTab'), FileUp],
             ['folder', t(lang, 'folderTab'), FolderOpen],
@@ -184,6 +230,80 @@ export function ImportExportView({ lang }: { lang: Lang }) {
             ))}
           </select>
         </div>
+
+        {tab === 'live' && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">FreeLLMAPI URL</label>
+                <input
+                  value={liveUrl}
+                  onChange={(e) => setLiveUrl(e.target.value)}
+                  placeholder="http://192.168.1.253:3001"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Bearer Token (optional)</label>
+                <input
+                  type="password"
+                  value={liveToken}
+                  onChange={(e) => setLiveToken(e.target.value)}
+                  placeholder="Optional admin/API token"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Admin Email (optional)</label>
+                <input
+                  value={liveEmail}
+                  onChange={(e) => setLiveEmail(e.target.value)}
+                  placeholder="ops@example.com"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Admin Password (optional)</label>
+                <input
+                  type="password"
+                  value={livePassword}
+                  onChange={(e) => setLivePassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">
+                Optional FreeLLMAPI Export JSON (if your FreeLLMAPI masks raw keys on /api/keys, paste it here to pair live health + resolved base URLs)
+              </label>
+              <textarea
+                value={livePairedJson}
+                onChange={(e) => setLivePairedJson(e.target.value)}
+                rows={4}
+                placeholder='{"keys": [{"platform": "agnes", "key": "...", "label": "main"}]}'
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100"
+              />
+            </div>
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={onlyHealthy} onChange={(e) => setOnlyHealthy(e.target.checked)} />
+                Only migrate healthy/active keys (skip dead/402/invalid)
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={importProfiles} onChange={(e) => setImportProfiles(e.target.checked)} />
+                Auto-create detected auto:* profiles (e.g. auto:ha_vision)
+              </label>
+            </div>
+            <button
+              onClick={handlePreviewLive}
+              disabled={busy || !liveUrl.trim()}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              Connect &amp; {t(lang, 'preview')}
+            </button>
+          </div>
+        )}
 
         {tab === 'paste' && (
           <div className="space-y-3">
@@ -274,6 +394,21 @@ export function ImportExportView({ lang }: { lang: Lang }) {
               {preview.summary.china_gated > 0 && (
                 <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-rose-300">
                   <ShieldAlert className="h-3 w-3" /> {preview.summary.china_gated} china-gated
+                </span>
+              )}
+              {(preview.skipped_unhealthy ?? 0) > 0 && (
+                <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">
+                  {preview.skipped_unhealthy} unhealthy skipped
+                </span>
+              )}
+              {(preview.provider_urls_resolved ?? 0) > 0 && (
+                <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-cyan-300">
+                  {preview.provider_urls_resolved} URLs resolved
+                </span>
+              )}
+              {(preview.detected_profiles?.length ?? 0) > 0 && (
+                <span className="rounded bg-violet-500/15 px-2 py-0.5 text-violet-300">
+                  +{preview.detected_profiles!.length} profiles
                 </span>
               )}
             </div>

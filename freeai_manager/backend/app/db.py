@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS pools (
     excluded_providers_json TEXT NOT NULL DEFAULT '[]',
     preferred_models_json TEXT NOT NULL DEFAULT '[]',
     strict_models INTEGER NOT NULL DEFAULT 0,
+    smart_prompt_routing INTEGER NOT NULL DEFAULT 0,
+    web_search_mode TEXT NOT NULL DEFAULT 'off',
     enabled INTEGER NOT NULL DEFAULT 1,
     is_system INTEGER NOT NULL DEFAULT 0
 );
@@ -95,6 +97,7 @@ CREATE TABLE IF NOT EXISTS assistants (
     expose_ha_tools INTEGER NOT NULL DEFAULT 1,
     allowed_areas_json TEXT NOT NULL DEFAULT '[]',
     memory_enabled INTEGER NOT NULL DEFAULT 0,
+    web_search_mode TEXT NOT NULL DEFAULT 'auto',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
@@ -113,7 +116,22 @@ CREATE TABLE IF NOT EXISTS request_logs (
     tokens_in INTEGER NOT NULL DEFAULT 0,
     tokens_out INTEGER NOT NULL DEFAULT 0,
     error_message TEXT NOT NULL DEFAULT '',
-    failover_attempts INTEGER NOT NULL DEFAULT 1
+    failover_attempts INTEGER NOT NULL DEFAULT 1,
+    prompt_category TEXT NOT NULL DEFAULT '',
+    web_search_used INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS model_bandit_stats (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    pulls INTEGER NOT NULL DEFAULT 0,
+    reward_sum REAL NOT NULL DEFAULT 0,
+    ok_count INTEGER NOT NULL DEFAULT 0,
+    err_count INTEGER NOT NULL DEFAULT 0,
+    latency_ema_ms REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (provider_id, model_id, category)
 );
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC);
@@ -257,6 +275,15 @@ class Database:
                 ("min_success_rate", "REAL NOT NULL DEFAULT 0"),
                 ("excluded_providers_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("strict_models", "INTEGER NOT NULL DEFAULT 0"),
+                ("smart_prompt_routing", "INTEGER NOT NULL DEFAULT 0"),
+                ("web_search_mode", "TEXT NOT NULL DEFAULT 'off'"),
+            ],
+            "assistants": [
+                ("web_search_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+            ],
+            "request_logs": [
+                ("prompt_category", "TEXT NOT NULL DEFAULT ''"),
+                ("web_search_used", "INTEGER NOT NULL DEFAULT 0"),
             ],
         }
         for table, columns in migrations.items():
@@ -314,6 +341,10 @@ class Database:
             "probe_rate_per_provider_sec": 1.0,
             "max_concurrent_vision": 2,
             "routing_strategy": "balanced",
+            "web_search_engine": "duckduckgo",
+            "web_search_searxng_url": "",
+            "web_search_api_key_enc": "",
+            "web_search_max_results": 5,
         }
         with self.transaction() as conn:
             for k, v in default_settings.items():
@@ -366,6 +397,10 @@ class Database:
             # One-time safe cleanup: disable paid live-discovered OpenRouter models so free pools stay free
             conn.execute(
                 "UPDATE models SET enabled = 0 WHERE provider_id = 'openrouter' AND is_free = 0 AND source = 'live'"
+            )
+            # Enable smart prompt routing by default on the primary 'auto' pool
+            conn.execute(
+                "UPDATE pools SET smart_prompt_routing = 1 WHERE slug = 'auto' AND smart_prompt_routing = 0"
             )
 
     def get_setting(self, key: str, default: Any = None) -> Any:

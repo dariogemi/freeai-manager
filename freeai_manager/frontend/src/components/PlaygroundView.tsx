@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ImagePlus, Send, X } from 'lucide-react';
+import { Globe, ImagePlus, Send, X } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
 import type { Assistant, Lang, Pool } from '../types';
@@ -7,13 +7,23 @@ import type { Assistant, Lang, Pool } from '../types';
 interface ChatItem {
   role: 'user' | 'assistant';
   content: string;
-  meta?: { provider_id: string; model_id: string; key_label: string; latency_ms: number; attempts: number };
+  meta?: {
+    provider_id: string;
+    model_id: string;
+    key_label: string;
+    latency_ms: number;
+    attempts: number;
+    category?: string;
+    web_search_used?: boolean;
+    web_sources?: Array<{ title: string; url: string; snippet?: string }>;
+  };
 }
 
 export function PlaygroundView({ lang }: { lang: Lang }) {
   const [pools, setPools] = useState<Pool[]>([]);
   const [assistants, setAssistants] = useState<Assistant[]>([]);
   const [target, setTarget] = useState('auto');
+  const [webMode, setWebMode] = useState<'off' | 'auto' | 'always'>('auto');
   const [prompt, setPrompt] = useState('');
   const [imageData, setImageData] = useState('');
   const [messages, setMessages] = useState<ChatItem[]>([]);
@@ -55,6 +65,7 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
         model: target,
         messages: updated.map((m) => ({ role: m.role, content: m.content })),
         image_data_url: imageData,
+        web_search: webMode,
       });
       setMessages([...updated, { role: 'assistant', content: res.reply, meta: res.meta }]);
       setImageData('');
@@ -69,26 +80,43 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
     <div className="flex h-[calc(100vh-8rem)] flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-white">{t(lang, 'playground')}</h1>
-        <select
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
-        >
-          <optgroup label="Pools">
-            {pools.map((p) => (
-              <option key={p.id} value={p.slug}>
-                {p.name} ({p.slug})
-              </option>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs">
+            <Globe className="h-3.5 w-3.5 text-sky-400" />
+            {(['off', 'auto', 'always'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setWebMode(mode)}
+                className={`rounded px-2 py-0.5 capitalize ${
+                  webMode === mode ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {mode}
+              </button>
             ))}
-          </optgroup>
-          <optgroup label="Assistants">
-            {assistants.map((a) => (
-              <option key={a.id} value={`assistant:${a.slug}`}>
-                {a.name} (assistant:{a.slug})
-              </option>
-            ))}
-          </optgroup>
-        </select>
+          </div>
+          <select
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+          >
+            <optgroup label="Pools">
+              {pools.map((p) => (
+                <option key={p.id} value={p.slug}>
+                  {p.name} ({p.slug})
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Assistants">
+              {assistants.map((a) => (
+                <option key={a.id} value={`assistant:${a.slug}`}>
+                  {a.name} (assistant:{a.slug})
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        </div>
       </div>
 
       {error && (
@@ -109,13 +137,38 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
                 {m.content}
               </div>
               {m.meta && (
-                <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-slate-400">
-                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-indigo-300">
-                    {m.meta.provider_id} / {m.meta.model_id}
-                  </span>
-                  <span>key: {m.meta.key_label || 'default'}</span>
-                  <span>{Math.round(m.meta.latency_ms)} ms</span>
-                  <span>{m.meta.attempts} attempt(s)</span>
+                <div className="mt-1 space-y-1">
+                  <div className="flex flex-wrap gap-2 text-[11px] text-slate-400">
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-indigo-300">
+                      {m.meta.provider_id} / {m.meta.model_id}
+                    </span>
+                    {m.meta.category && (
+                      <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-fuchsia-300">{m.meta.category}</span>
+                    )}
+                    {m.meta.web_search_used && (
+                      <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">
+                        <Globe className="h-3 w-3" /> Web grounded
+                      </span>
+                    )}
+                    <span>key: {m.meta.key_label || 'default'}</span>
+                    <span>{Math.round(m.meta.latency_ms)} ms</span>
+                    <span>{m.meta.attempts} attempt(s)</span>
+                  </div>
+                  {m.meta.web_sources && m.meta.web_sources.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 text-[10px]">
+                      {m.meta.web_sources.slice(0, 4).map((s, si) => (
+                        <a
+                          key={si}
+                          href={s.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-sky-300 hover:border-sky-500"
+                        >
+                          [{si + 1}] {s.title.slice(0, 42)}
+                        </a>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

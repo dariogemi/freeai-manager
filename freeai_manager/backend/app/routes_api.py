@@ -16,7 +16,9 @@ from .crypto import KeyVault, key_fingerprint, mask_key
 from .db import Database
 from .health import HealthChecker
 from .importer import ImporterService
+from .migrator_freellmapi import FreeLLMAPIMigrator
 from .router_engine import RouterEngine, RoutingError, compute_feasibility_score
+from .web_search import WebSearchService
 from .schemas import (
     AssistantCreate,
     AssistantUpdate,
@@ -28,6 +30,8 @@ from .schemas import (
     ImportScanFolderRequest,
     KeyCreate,
     KeyUpdate,
+    MigrateFreeLLMAPICommitRequest,
+    MigrateFreeLLMAPIPreviewRequest,
     ModelDiscoverRequest,
     ModelUpdate,
     PlaygroundChatRequest,
@@ -35,6 +39,7 @@ from .schemas import (
     PoolUpdate,
     SettingsUpdate,
     VerifyModelsRequest,
+    WebSearchTestRequest,
 )
 
 router = APIRouter(tags=["api"])
@@ -60,6 +65,8 @@ def _row_to_pool(row: dict[str, Any]) -> dict[str, Any]:
         "excluded_providers": json.loads(row.get("excluded_providers_json") or "[]"),
         "preferred_models": json.loads(row.get("preferred_models_json") or "[]"),
         "strict_models": bool(row.get("strict_models") or 0),
+        "smart_prompt_routing": bool(row.get("smart_prompt_routing") or 0),
+        "web_search_mode": str(row.get("web_search_mode") or "off"),
         "enabled": bool(row["enabled"]),
         "is_system": bool(row["is_system"]),
     }
@@ -78,6 +85,7 @@ def _row_to_assistant(row: dict[str, Any]) -> dict[str, Any]:
         "expose_ha_tools": bool(row["expose_ha_tools"]),
         "allowed_areas": json.loads(row.get("allowed_areas_json") or "[]"),
         "memory_enabled": bool(row["memory_enabled"]),
+        "web_search_mode": str(row.get("web_search_mode") or "auto"),
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -476,8 +484,9 @@ async def create_pool(request: Request, body: PoolCreate) -> dict[str, Any]:
             slug, name, description, strategy, require_vision, require_tools,
             require_json, free_only, min_context_tokens, max_latency_ms,
             only_verified, min_success_rate, allowed_providers_json,
-            excluded_providers_json, preferred_models_json, strict_models, enabled, is_system
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            excluded_providers_json, preferred_models_json, strict_models,
+            smart_prompt_routing, web_search_mode, enabled, is_system
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         """,
         (
             slug,
@@ -496,6 +505,8 @@ async def create_pool(request: Request, body: PoolCreate) -> dict[str, Any]:
             json.dumps(body.excluded_providers),
             json.dumps(body.preferred_models),
             1 if body.strict_models else 0,
+            1 if body.smart_prompt_routing else 0,
+            body.web_search_mode,
             1 if body.enabled else 0,
         ),
     )
@@ -515,7 +526,8 @@ async def update_pool(request: Request, pool_id: int, body: PoolUpdate) -> dict[
         SET name = ?, description = ?, strategy = ?, require_vision = ?, require_tools = ?,
             require_json = ?, free_only = ?, min_context_tokens = ?, max_latency_ms = ?,
             only_verified = ?, min_success_rate = ?, allowed_providers_json = ?,
-            excluded_providers_json = ?, preferred_models_json = ?, strict_models = ?, enabled = ?
+            excluded_providers_json = ?, preferred_models_json = ?, strict_models = ?,
+            smart_prompt_routing = ?, web_search_mode = ?, enabled = ?
         WHERE id = ?
         """,
         (
@@ -534,6 +546,8 @@ async def update_pool(request: Request, pool_id: int, body: PoolUpdate) -> dict[
             json.dumps(body.excluded_providers) if body.excluded_providers is not None else (row.get("excluded_providers_json") or "[]"),
             json.dumps(body.preferred_models) if body.preferred_models is not None else row["preferred_models_json"],
             int(body.strict_models) if body.strict_models is not None else int(row.get("strict_models") or 0),
+            int(body.smart_prompt_routing) if body.smart_prompt_routing is not None else int(row.get("smart_prompt_routing") or 0),
+            body.web_search_mode if body.web_search_mode is not None else str(row.get("web_search_mode") or "off"),
             int(body.enabled) if body.enabled is not None else row["enabled"],
             pool_id,
         ),
@@ -772,8 +786,8 @@ async def create_assistant(request: Request, body: AssistantCreate) -> dict[str,
         INSERT INTO assistants (
             slug, name, description, model_target, system_prompt,
             temperature, max_tokens, expose_ha_tools, allowed_areas_json,
-            memory_enabled, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            memory_enabled, web_search_mode, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             slug,
@@ -786,6 +800,7 @@ async def create_assistant(request: Request, body: AssistantCreate) -> dict[str,
             1 if body.expose_ha_tools else 0,
             json.dumps(body.allowed_areas),
             1 if body.memory_enabled else 0,
+            body.web_search_mode,
             1 if body.enabled else 0,
             now,
             now,
@@ -806,7 +821,7 @@ async def update_assistant(request: Request, assistant_id: int, body: AssistantU
         UPDATE assistants
         SET name = ?, description = ?, model_target = ?, system_prompt = ?,
             temperature = ?, max_tokens = ?, expose_ha_tools = ?, allowed_areas_json = ?,
-            memory_enabled = ?, enabled = ?, updated_at = ?
+            memory_enabled = ?, web_search_mode = ?, enabled = ?, updated_at = ?
         WHERE id = ?
         """,
         (
@@ -819,6 +834,7 @@ async def update_assistant(request: Request, assistant_id: int, body: AssistantU
             int(body.expose_ha_tools) if body.expose_ha_tools is not None else row["expose_ha_tools"],
             json.dumps(body.allowed_areas) if body.allowed_areas is not None else row["allowed_areas_json"],
             int(body.memory_enabled) if body.memory_enabled is not None else row["memory_enabled"],
+            body.web_search_mode if body.web_search_mode is not None else str(row.get("web_search_mode") or "auto"),
             int(body.enabled) if body.enabled is not None else row["enabled"],
             time.time(),
             assistant_id,
@@ -855,6 +871,8 @@ async def playground_chat(request: Request, body: PlaygroundChatRequest) -> dict
     }
     if body.temperature is not None:
         req["temperature"] = body.temperature
+    if body.web_search is not None:
+        req["web_search"] = body.web_search
     try:
         res = await engine.chat_completion(req)
     except RoutingError as exc:
@@ -871,15 +889,85 @@ async def playground_chat(request: Request, body: PlaygroundChatRequest) -> dict
             "key_label": res.key_label,
             "latency_ms": round(res.latency_ms, 1),
             "attempts": res.attempts,
+            "category": res.category,
+            "web_search_used": res.web_search_used,
+            "web_sources": res.web_sources or [],
             "usage": res.payload.get("usage", {}),
         },
     }
+
+
+@router.post("/api/migrate/freellmapi/preview")
+async def migrate_freellmapi_preview(request: Request, body: MigrateFreeLLMAPIPreviewRequest) -> dict[str, Any]:
+    migrator: FreeLLMAPIMigrator = request.app.state.migrator
+    try:
+        return await migrator.preview_from_instance(
+            body.base_url,
+            email=body.email,
+            password=body.password,
+            bearer_token=body.bearer_token,
+            exported_json=body.exported_json,
+            only_healthy=body.only_healthy,
+            import_profiles=body.import_profiles,
+            hide_china_gated=body.hide_china_gated,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/migrate/freellmapi/commit")
+async def migrate_freellmapi_commit(request: Request, body: MigrateFreeLLMAPICommitRequest) -> dict[str, Any]:
+    migrator: FreeLLMAPIMigrator = request.app.state.migrator
+    try:
+        return migrator.commit_migration(
+            preview_token=body.preview_token,
+            provider_overrides=body.provider_overrides,
+            include_china_gated=body.include_china_gated,
+            validate_after_import=body.validate_after_import,
+            create_profiles=body.create_profiles,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/web-search/test")
+async def test_web_search(request: Request, body: WebSearchTestRequest) -> dict[str, Any]:
+    ws: WebSearchService = request.app.state.web_search
+    started = time.perf_counter()
+    results = await ws.search(
+        body.query,
+        engine_override=body.engine or "",
+        max_results_override=body.max_results,
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return {
+        "query": body.query,
+        "engine": body.engine or request.app.state.db.get_setting("web_search_engine", "duckduckgo"),
+        "latency_ms": round(elapsed_ms, 1),
+        "count": len(results),
+        "results": results,
+    }
+
+
+@router.get("/api/bandit/stats")
+async def get_bandit_stats(request: Request) -> list[dict[str, Any]]:
+    db: Database = request.app.state.db
+    rows = db.fetch_all(
+        "SELECT * FROM model_bandit_stats ORDER BY category ASC, (reward_sum / MAX(pulls, 1)) DESC LIMIT 100"
+    )
+    for r in rows:
+        pulls = int(r["pulls"] or 0)
+        r["mean_reward"] = round(float(r["reward_sum"]) / pulls, 3) if pulls > 0 else 0.0
+        r["latency_ema_ms"] = round(float(r["latency_ema_ms"] or 0.0), 1)
+    return rows
 
 
 @router.get("/api/settings")
 async def get_settings(request: Request) -> dict[str, Any]:
     db: Database = request.app.state.db
     settings = db.get_all_settings()
+    enc_ws_key = str(settings.pop("web_search_api_key_enc", "") or "")
+    settings["web_search_api_key_set"] = bool(enc_ws_key)
     settings["share_import_dir"] = str(request.app.state.settings.share_import_dir)
     settings["catalog_version"] = request.app.state.catalog.version
     settings["version"] = __version__
@@ -889,7 +977,11 @@ async def get_settings(request: Request) -> dict[str, Any]:
 @router.patch("/api/settings")
 async def update_settings(request: Request, body: SettingsUpdate) -> dict[str, Any]:
     db: Database = request.app.state.db
+    vault: KeyVault = request.app.state.vault
     updates = body.model_dump(exclude_none=True)
+    if "web_search_api_key" in updates:
+        raw_ws = str(updates.pop("web_search_api_key") or "").strip()
+        db.set_setting("web_search_api_key_enc", vault.encrypt(raw_ws) if raw_ws else "")
     for k, v in updates.items():
         db.set_setting(k, v)
     return await get_settings(request)

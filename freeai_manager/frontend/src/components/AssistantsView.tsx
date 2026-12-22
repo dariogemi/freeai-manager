@@ -36,6 +36,7 @@ export function AssistantsView({ lang }: { lang: Lang }) {
           temperature: editing.temperature ?? 0.3,
           max_tokens: editing.max_tokens ?? 512,
           expose_ha_tools: editing.expose_ha_tools ?? true,
+          web_search_mode: editing.web_search_mode || 'auto',
         });
       }
       setEditing(null);
@@ -67,6 +68,7 @@ export function AssistantsView({ lang }: { lang: Lang }) {
               temperature: 0.3,
               max_tokens: 512,
               expose_ha_tools: true,
+              web_search_mode: 'auto',
               enabled: true,
             })
           }
@@ -106,6 +108,9 @@ export function AssistantsView({ lang }: { lang: Lang }) {
                     <Wrench className="h-3 w-3" /> HA Tools
                   </span>
                 )}
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                  {t(lang, 'webSearch')}: {a.web_search_mode || 'auto'}
+                </span>
               </div>
             </div>
             <div className="mt-4 flex justify-end gap-2 border-t border-slate-800 pt-3">
@@ -203,14 +208,28 @@ export function AssistantsView({ lang }: { lang: Lang }) {
                 />
               </div>
             </div>
-            <label className="flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={editing.expose_ha_tools ?? true}
-                onChange={(e) => setEditing({ ...editing, expose_ha_tools: e.target.checked })}
-              />
-              Expose Home Assistant Assist tools
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={editing.expose_ha_tools ?? true}
+                  onChange={(e) => setEditing({ ...editing, expose_ha_tools: e.target.checked })}
+                />
+                Expose Home Assistant Assist tools
+              </label>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-400">{t(lang, 'webSearch')}:</span>
+                <select
+                  value={editing.web_search_mode || 'auto'}
+                  onChange={(e) => setEditing({ ...editing, web_search_mode: e.target.value as Assistant['web_search_mode'] })}
+                  className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                >
+                  <option value="off">off</option>
+                  <option value="auto">auto</option>
+                  <option value="always">always</option>
+                </select>
+              </div>
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

@@ -7,6 +7,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 StrategyType = Literal["balanced", "fastest", "smartest", "most_reliable", "round_robin"]
+WebSearchModeType = Literal["off", "auto", "always"]
+WebSearchEngineType = Literal["duckduckgo", "searxng", "brave", "tavily"]
 
 
 class KeyCreate(BaseModel):
@@ -79,6 +81,8 @@ class PoolCreate(BaseModel):
     excluded_providers: list[str] = Field(default_factory=list)
     preferred_models: list[str] = Field(default_factory=list)
     strict_models: bool = False
+    smart_prompt_routing: bool = False
+    web_search_mode: WebSearchModeType = "off"
     enabled: bool = True
 
 
@@ -98,6 +102,8 @@ class PoolUpdate(BaseModel):
     excluded_providers: list[str] | None = None
     preferred_models: list[str] | None = None
     strict_models: bool | None = None
+    smart_prompt_routing: bool | None = None
+    web_search_mode: WebSearchModeType | None = None
     enabled: bool | None = None
 
 
@@ -137,6 +143,7 @@ class AssistantCreate(BaseModel):
     expose_ha_tools: bool = True
     allowed_areas: list[str] = Field(default_factory=list)
     memory_enabled: bool = False
+    web_search_mode: WebSearchModeType = "auto"
     enabled: bool = True
 
 
@@ -150,6 +157,7 @@ class AssistantUpdate(BaseModel):
     expose_ha_tools: bool | None = None
     allowed_areas: list[str] | None = None
     memory_enabled: bool | None = None
+    web_search_mode: WebSearchModeType | None = None
     enabled: bool | None = None
 
 
@@ -162,8 +170,34 @@ class PlaygroundChatRequest(BaseModel):
     model: str = "auto"
     messages: list[PlaygroundMessage]
     image_data_url: str = ""
+    web_search: WebSearchModeType | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=16, le=8192)
+
+
+class MigrateFreeLLMAPIPreviewRequest(BaseModel):
+    base_url: str
+    email: str = ""
+    password: str = ""
+    bearer_token: str = ""
+    exported_json: str = ""
+    only_healthy: bool = True
+    import_profiles: bool = True
+    hide_china_gated: bool | None = None
+
+
+class MigrateFreeLLMAPICommitRequest(BaseModel):
+    preview_token: str
+    provider_overrides: dict[str, str] = Field(default_factory=dict)
+    include_china_gated: bool = False
+    validate_after_import: bool = True
+    create_profiles: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WebSearchTestRequest(BaseModel):
+    query: str
+    engine: WebSearchEngineType | None = None
+    max_results: int | None = Field(default=None, ge=1, le=10)
 
 
 class SettingsUpdate(BaseModel):
@@ -174,3 +208,7 @@ class SettingsUpdate(BaseModel):
     probe_rate_per_provider_sec: float | None = Field(default=None, ge=0.2, le=30.0)
     max_concurrent_vision: int | None = Field(default=None, ge=1, le=8)
     routing_strategy: StrategyType | None = None
+    web_search_engine: WebSearchEngineType | None = None
+    web_search_searxng_url: str | None = None
+    web_search_api_key: str | None = None
+    web_search_max_results: int | None = Field(default=None, ge=1, le=10)

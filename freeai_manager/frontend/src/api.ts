@@ -72,6 +72,25 @@ export const api = {
     delete_scanned_files?: boolean;
     validate_after_import?: boolean;
   }) => request<{ imported: number; skipped: number; deleted_files: number; queued_for_validation: number }>('api/import/commit', { method: 'POST', body: JSON.stringify(payload) }),
+  migrateFreeLLMAPIPreview: (payload: {
+    base_url: string;
+    email?: string;
+    password?: string;
+    bearer_token?: string;
+    exported_json?: string;
+    only_healthy?: boolean;
+    import_profiles?: boolean;
+  }) => request<ImportPreviewResponse>('api/migrate/freellmapi/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  migrateFreeLLMAPICommit: (payload: {
+    preview_token: string;
+    provider_overrides?: Record<string, string>;
+    validate_after_import?: boolean;
+    create_profiles?: Array<{ slug: string; name: string; require_vision: boolean; require_tools: boolean; strategy: string }>;
+  }) =>
+    request<{ imported: number; skipped: number; queued_for_validation: number; created_pools: number }>(
+      'api/migrate/freellmapi/commit',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   exportFreeLLMAPI: () => request<Record<string, unknown>>('api/export/freellmapi'),
   exportEncrypted: (passphrase: string) =>
@@ -123,15 +142,32 @@ export const api = {
     model: string;
     messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
     image_data_url?: string;
+    web_search?: 'off' | 'auto' | 'always';
     temperature?: number;
   }) =>
     request<{
       reply: string;
-      meta: { provider_id: string; model_id: string; key_id: number; key_label: string; latency_ms: number; attempts: number };
+      meta: {
+        provider_id: string;
+        model_id: string;
+        key_id: number;
+        key_label: string;
+        latency_ms: number;
+        attempts: number;
+        category?: string;
+        web_search_used?: boolean;
+        web_sources?: Array<{ title: string; url: string; snippet?: string }>;
+      };
     }>('api/playground/chat', { method: 'POST', body: JSON.stringify(payload) }),
 
+  testWebSearch: (query: string, engine?: string) =>
+    request<{ query: string; engine: string; latency_ms: number; count: number; results: Array<{ title: string; url: string; snippet: string }> }>(
+      'api/web-search/test',
+      { method: 'POST', body: JSON.stringify({ query, engine }) },
+    ),
+
   getSettings: () => request<AppSettings>('api/settings'),
-  updateSettings: (payload: Partial<AppSettings>) =>
+  updateSettings: (payload: Partial<AppSettings> & { web_search_api_key?: string }) =>
     request<AppSettings>('api/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
   generateGatewayKey: () => request<{ gateway_api_key: string }>('api/settings/generate-gateway-key', { method: 'POST' }),
 };

@@ -113,6 +113,8 @@ async def chat_completions(request: Request):
             "X-FreeAI-Key-Id": str(res.key_id),
             "X-FreeAI-Latency-Ms": str(round(res.latency_ms, 1)),
             "X-FreeAI-Attempts": str(res.attempts),
+            "X-FreeAI-Category": res.category,
+            "X-FreeAI-Web-Search": "1" if res.web_search_used else "0",
         }
         return JSONResponse(content=res.payload, headers=headers)
     except RoutingError as exc:

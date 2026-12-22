@@ -16,6 +16,13 @@ from .catalog_service import CatalogService
 from .crypto import KeyVault
 from .db import Database
 from .health import HealthChecker, is_quota_or_payment_error
+from .prompt_classifier import (
+    classify_prompt,
+    compute_bandit_reward,
+    extract_latest_user_text,
+    ucb_score,
+)
+from .web_search import WebSearchService, format_grounding_block, should_trigger_web_search
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +148,7 @@ class Candidate:
     err_count: int = 0
     model_latency_ms: float = 0.0
     feasibility_score: float = 50.0
+    bandit_score: float = 0.62
 
 
 @dataclass(slots=True)
@@ -153,6 +161,9 @@ class RouteResult:
     latency_ms: float
     attempts: int
     status_code: int = 200
+    category: str = "general"
+    web_search_used: bool = False
+    web_sources: list[dict[str, str]] | None = None
 
 
 class RoutingError(RuntimeError):
@@ -430,14 +441,75 @@ class RouterEngine:
         catalog: CatalogService,
         health: HealthChecker,
         *,
+        web_search: WebSearchService | None = None,
         max_failover_attempts: int = 10,
     ) -> None:
         self.db = db
         self.vault = vault
         self.catalog = catalog
         self.health = health
+        self.web_search = web_search
         self.max_failover_attempts = max_failover_attempts
         self._rr_counter = 0
+
+    def record_bandit_outcome(
+        self,
+        provider_id: str,
+        model_id: str,
+        category: str,
+        ok: bool,
+        latency_ms: float,
+        context_window: int = 0,
+    ) -> None:
+        if not category:
+            category = "general"
+        reward = compute_bandit_reward(category, ok, latency_ms, context_window)
+        now = time.time()
+        existing = self.db.fetch_one(
+            "SELECT pulls, reward_sum, ok_count, err_count, latency_ema_ms FROM model_bandit_stats WHERE provider_id = ? AND model_id = ? AND category = ?",
+            (provider_id, model_id, category),
+        )
+        if existing:
+            pulls = int(existing["pulls"]) + 1
+            reward_sum = float(existing["reward_sum"]) + reward
+            ok_c = int(existing["ok_count"]) + (1 if ok else 0)
+            err_c = int(existing["err_count"]) + (0 if ok else 1)
+            prev_lat = float(existing["latency_ema_ms"] or 0.0)
+            lat_ema = latency_ms if (ok and prev_lat <= 0) else ((0.3 * latency_ms + 0.7 * prev_lat) if ok else prev_lat)
+            self.db.execute(
+                """
+                UPDATE model_bandit_stats
+                SET pulls = ?, reward_sum = ?, ok_count = ?, err_count = ?, latency_ema_ms = ?, updated_at = ?
+                WHERE provider_id = ? AND model_id = ? AND category = ?
+                """,
+                (pulls, round(reward_sum, 4), ok_c, err_c, round(lat_ema, 2), now, provider_id, model_id, category),
+            )
+        else:
+            self.db.execute(
+                """
+                INSERT INTO model_bandit_stats (
+                    provider_id, model_id, category, pulls, reward_sum, ok_count, err_count, latency_ema_ms, updated_at
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+                """,
+                (provider_id, model_id, category, round(reward, 4), 1 if ok else 0, 0 if ok else 1, round(latency_ms if ok else 0.0, 2), now),
+            )
+
+    def _bandit_scores_for_category(self, category: str) -> dict[tuple[str, str], float]:
+        if not category:
+            return {}
+        rows = self.db.fetch_all(
+            "SELECT provider_id, model_id, pulls, reward_sum FROM model_bandit_stats WHERE category = ?",
+            (category,),
+        )
+        total_pulls = sum(int(r["pulls"]) for r in rows)
+        return {
+            (str(r["provider_id"]), str(r["model_id"])): ucb_score(
+                int(r["pulls"]),
+                float(r["reward_sum"]),
+                total_pulls,
+            )
+            for r in rows
+        }
 
     def _log_request(
         self,
@@ -453,13 +525,16 @@ class RouterEngine:
         tokens_out: int,
         error_message: str,
         attempts: int,
+        prompt_category: str = "",
+        web_search_used: bool = False,
     ) -> None:
         self.db.execute(
             """
             INSERT INTO request_logs (
                 request_id, created_at, requested_model, resolved_provider, resolved_model,
-                key_id, status_code, latency_ms, tokens_in, tokens_out, error_message, failover_attempts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                key_id, status_code, latency_ms, tokens_in, tokens_out, error_message, failover_attempts,
+                prompt_category, web_search_used
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -474,6 +549,8 @@ class RouterEngine:
                 max(0, tokens_out),
                 (error_message or "")[:400],
                 attempts,
+                prompt_category,
+                1 if web_search_used else 0,
             ),
         )
 
@@ -548,6 +625,8 @@ class RouterEngine:
         needs_vision: bool = False,
         needs_tools: bool = False,
         needs_json: bool = False,
+        category: str = "",
+        strategy_override: str = "",
     ) -> list[Candidate]:
         now = time.time()
         target = (requested_model or "auto").strip()
@@ -652,7 +731,9 @@ class RouterEngine:
         only_verified = bool(pool and pool.get("only_verified"))
         min_success = float((pool or {}).get("min_success_rate") or 0.0)
         strict_models = bool(pool and pool.get("strict_models"))
-        strategy = str((pool or {}).get("strategy") or self.db.get_setting("routing_strategy", "balanced"))
+        smart_routing = bool(pool and pool.get("smart_prompt_routing"))
+        strategy = strategy_override or str((pool or {}).get("strategy") or self.db.get_setting("routing_strategy", "balanced"))
+        bandit_map = self._bandit_scores_for_category(category) if (category and (smart_routing or pool)) else {}
         allowed_providers = json.loads((pool or {}).get("allowed_providers_json") or "[]")
         excluded_providers = json.loads((pool or {}).get("excluded_providers_json") or "[]")
         preferred_models = json.loads((pool or {}).get("preferred_models_json") or "[]")
@@ -714,6 +795,7 @@ class RouterEngine:
                             err_count=m_err,
                             model_latency_ms=m_lat,
                             feasibility_score=compute_feasibility_score(m, k),
+                            bandit_score=bandit_map.get((pid, mid), 0.62),
                         )
                     )
             return out
@@ -816,13 +898,14 @@ class RouterEngine:
                 )
             )
         else:
-            # balanced
+            # balanced — uses contextual bandit UCB score when available
             candidates.sort(
                 key=lambda c: (
                     p_rank(c),
                     health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
+                    -round(c.bandit_score, 2),
                     -c.feasibility_score,
                     prov_rank(c.provider_id),
                     eff_lat(c),
@@ -845,6 +928,39 @@ class RouterEngine:
             out["max_tokens"] = int(assistant.get("max_tokens", 512))
         return out
 
+    async def _maybe_ground_with_web_search(
+        self,
+        req_body: dict[str, Any],
+        target: str,
+        assistant: dict[str, Any] | None,
+        override_mode: str = "",
+    ) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        if self.web_search is None:
+            return req_body, []
+        mode = (override_mode or "").strip().lower()
+        if not mode:
+            if assistant and assistant.get("web_search_mode"):
+                mode = str(assistant["web_search_mode"])
+            elif target == "auto" or target.startswith("auto:"):
+                pool_row = self.db.fetch_one("SELECT web_search_mode FROM pools WHERE slug = ?", (target,))
+                mode = str((pool_row or {}).get("web_search_mode") or "off")
+            else:
+                mode = "off"
+
+        user_text = extract_latest_user_text(req_body.get("messages") or [])
+        if not should_trigger_web_search(user_text, mode):
+            return req_body, []
+        results = await self.web_search.search(user_text)
+        if not results:
+            return req_body, []
+
+        block = format_grounding_block(user_text, results)
+        grounded = dict(req_body)
+        msgs = list(grounded.get("messages") or [])
+        msgs.insert(0, {"role": "system", "content": block})
+        grounded["messages"] = msgs
+        return grounded, results
+
     async def chat_completion(self, body: dict[str, Any]) -> RouteResult:
         request_id = secrets.token_hex(6)
         raw_requested = str(body.get("model") or "auto")
@@ -858,11 +974,37 @@ class RouterEngine:
             "json_schema",
         )
 
+        # Smart prompt classification (runs in <1ms locally)
+        cls = classify_prompt(messages, has_tools=needs_tools, wants_json=needs_json)
+        category = cls.category
+        strategy_override = ""
+        pool_row = (
+            self.db.fetch_one("SELECT smart_prompt_routing FROM pools WHERE slug = ?", (target,))
+            if (target == "auto" or target.startswith("auto:"))
+            else None
+        )
+        if pool_row and pool_row.get("smart_prompt_routing"):
+            if cls.needs_vision:
+                needs_vision = True
+            if cls.needs_json:
+                needs_json = True
+            if cls.prefers_fast:
+                strategy_override = "fastest"
+            elif cls.prefers_smart:
+                strategy_override = "smartest"
+
+        # Optional web search grounding (without mutating caller history)
+        ws_override = str(body.get("web_search") or "") if isinstance(body.get("web_search"), str) else ("always" if body.get("web_search") is True else ("off" if body.get("web_search") is False else ""))
+        req_body, web_sources = await self._maybe_ground_with_web_search(req_body, target, assistant, override_mode=ws_override)
+        web_search_used = bool(web_sources)
+
         candidates = self.get_candidates(
             target,
             needs_vision=needs_vision,
             needs_tools=needs_tools,
             needs_json=needs_json,
+            category=category,
+            strategy_override=strategy_override,
         )
         if not candidates:
             msg = f"No healthy provider keys/models available for '{raw_requested}'"
@@ -880,6 +1022,8 @@ class RouterEngine:
                 tokens_out=0,
                 error_message=msg,
                 attempts=0,
+                prompt_category=category,
+                web_search_used=web_search_used,
             )
             raise RoutingError(msg, status_code=503, attempts=0)
 
@@ -934,6 +1078,7 @@ class RouterEngine:
                         if resp.status_code in (400, 404, 410, 422):
                             # Model-level incompatibility or deprecation — quarantine/degrade model without banning the key
                             self.record_model_failure(cand.provider_id, cand.model_id, resp.status_code, err_text)
+                            self.record_bandit_outcome(cand.provider_id, cand.model_id, category, False, elapsed_ms, cand.context_window)
                             logger.debug("Skipping incompatible/gone model %s", last_err)
                             continue
                         if resp.status_code == 408 or resp.status_code >= 500:
@@ -954,6 +1099,7 @@ class RouterEngine:
 
                     self.health.record_success(cand.key_id, elapsed_ms, t_in, t_out)
                     self.record_model_success(cand.provider_id, cand.model_id, elapsed_ms)
+                    self.record_bandit_outcome(cand.provider_id, cand.model_id, category, True, elapsed_ms, cand.context_window)
                     self._log_request(
                         request_id=request_id,
                         requested_model=raw_requested,
@@ -966,6 +1112,8 @@ class RouterEngine:
                         tokens_out=t_out,
                         error_message="",
                         attempts=attempts_made,
+                        prompt_category=category,
+                        web_search_used=web_search_used,
                     )
                     return RouteResult(
                         payload=payload,
@@ -975,6 +1123,9 @@ class RouterEngine:
                         key_label=cand.key_label,
                         latency_ms=elapsed_ms,
                         attempts=attempts_made,
+                        category=category,
+                        web_search_used=web_search_used,
+                        web_sources=web_sources,
                     )
                 except (httpx.TimeoutException, httpx.TransportError, ValueError) as exc:
                     elapsed_ms = (time.perf_counter() - started) * 1000.0

@@ -82,6 +82,8 @@ export interface Pool {
   excluded_providers: string[];
   preferred_models: string[];
   strict_models: boolean;
+  smart_prompt_routing: boolean;
+  web_search_mode: 'off' | 'auto' | 'always';
   enabled: boolean;
   is_system: boolean;
 }
@@ -135,6 +137,7 @@ export interface Assistant {
   expose_ha_tools: boolean;
   allowed_areas: string[];
   memory_enabled: boolean;
+  web_search_mode: 'off' | 'auto' | 'always';
   enabled: boolean;
 }
 
@@ -208,6 +211,18 @@ export interface ImportPreviewResponse {
   files_scanned: number;
   folder?: string;
   folder_exists?: boolean;
+  source_url?: string;
+  server_keys_found?: number;
+  provider_urls_resolved?: number;
+  skipped_unhealthy?: number;
+  detected_profiles?: Array<{
+    slug: string;
+    name: string;
+    require_vision: boolean;
+    require_tools: boolean;
+    strategy: string;
+  }>;
+  warnings?: string[];
   summary: {
     total: number;
     new: number;
@@ -227,6 +242,10 @@ export interface AppSettings {
   probe_rate_per_provider_sec: number;
   max_concurrent_vision: number;
   routing_strategy: string;
+  web_search_engine: 'duckduckgo' | 'searxng' | 'brave' | 'tavily';
+  web_search_searxng_url: string;
+  web_search_api_key_set: boolean;
+  web_search_max_results: number;
   share_import_dir: string;
   catalog_version: string;
   version: string;

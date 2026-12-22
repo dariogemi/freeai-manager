@@ -117,6 +117,8 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
         excluded_providers: editingPool.excluded_providers,
         preferred_models: editingPool.preferred_models,
         strict_models: editingPool.strict_models,
+        smart_prompt_routing: editingPool.smart_prompt_routing,
+        web_search_mode: editingPool.web_search_mode,
       });
       setEditingPool(updated);
       await load();
@@ -296,6 +298,8 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
 
               <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
                 <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-cyan-300">{pool.strategy}</span>
+                {pool.smart_prompt_routing && <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-fuchsia-300">Smart Prompt</span>}
+                {pool.web_search_mode !== 'off' && <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">Web:{pool.web_search_mode}</span>}
                 {pool.require_vision && <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-cyan-300">Vision</span>}
                 {pool.require_tools && <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-300">Tools</span>}
                 {pool.require_json && <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">JSON</span>}
@@ -586,6 +590,7 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
                   ['free_only', 'Free Only'],
                   ['only_verified', t(lang, 'verifiedOnly')],
                   ['strict_models', t(lang, 'lockStrictSet')],
+                  ['smart_prompt_routing', t(lang, 'smartPromptRouting')],
                 ] as const).map(([field, label]) => (
                   <label key={field} className="inline-flex cursor-pointer items-center gap-1.5 text-slate-200">
                     <input
@@ -596,6 +601,18 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
                     {label}
                   </label>
                 ))}
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400">{t(lang, 'webSearch')}:</span>
+                  <select
+                    value={editingPool.web_search_mode}
+                    onChange={(e) => setEditingPool({ ...editingPool, web_search_mode: e.target.value as Pool['web_search_mode'] })}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                  >
+                    <option value="off">off</option>
+                    <option value="auto">auto</option>
+                    <option value="always">always</option>
+                  </select>
+                </div>
                 <div className="ml-auto flex items-center gap-2">
                   <span className="text-slate-400">Min Success:</span>
                   <select

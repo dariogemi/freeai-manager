@@ -17,9 +17,11 @@ from .crypto import KeyVault
 from .db import Database
 from .health import HealthChecker
 from .importer import ImporterService
+from .migrator_freellmapi import FreeLLMAPIMigrator
 from .router_engine import RouterEngine
 from .routes_api import router as api_router
 from .routes_proxy import router as proxy_router
+from .web_search import WebSearchService
 
 
 def create_app(settings: Settings | None = None, *, enable_background_workers: bool = True) -> FastAPI:
@@ -45,11 +47,14 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
         catalog = CatalogService(cfg, db, vault)
         health = HealthChecker(db, catalog, max_concurrency=cfg.max_probe_concurrency)
         importer = ImporterService(db, vault, catalog, health, cfg.share_import_dir)
+        migrator = FreeLLMAPIMigrator(db, catalog, importer)
+        web_search = WebSearchService(db, vault)
         router_engine = RouterEngine(
             db,
             vault,
             catalog,
             health,
+            web_search=web_search,
             max_failover_attempts=cfg.max_failover_attempts,
         )
 
@@ -59,6 +64,8 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
         app.state.catalog = catalog
         app.state.health = health
         app.state.importer = importer
+        app.state.migrator = migrator
+        app.state.web_search = web_search
         app.state.router_engine = router_engine
 
         if cfg.config_path or cfg.config_json:

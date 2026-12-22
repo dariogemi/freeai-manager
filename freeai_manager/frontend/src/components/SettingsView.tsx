@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Copy, Globe, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
 import type { AppSettings, Lang } from '../types';
@@ -8,6 +8,9 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [msg, setMsg] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [wsApiKey, setWsApiKey] = useState('');
+  const [wsTestQuery, setWsTestQuery] = useState('latest Home Assistant release');
+  const [wsTesting, setWsTesting] = useState(false);
 
   const load = async () => setSettings(await api.getSettings());
 
@@ -15,7 +18,7 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
     load().catch((e) => setMsg(String(e)));
   }, []);
 
-  const handleSave = async (patch: Partial<AppSettings>) => {
+  const handleSave = async (patch: Partial<AppSettings> & { web_search_api_key?: string }) => {
     const updated = await api.updateSettings(patch);
     setSettings(updated);
     setMsg('Settings updated.');
@@ -132,6 +135,92 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
                 <Copy className="h-4 w-4" />
               </button>
             )}
+          </div>
+        </div>
+
+        <div className="space-y-3 border-t border-slate-800 pt-4">
+          <div className="flex items-center gap-2 font-medium text-white">
+            <Globe className="h-4 w-4 text-sky-400" />
+            Web Search Grounding (Free DuckDuckGo / SearXNG / Brave / Tavily)
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Engine</label>
+              <select
+                value={settings.web_search_engine}
+                onChange={(e) => handleSave({ web_search_engine: e.target.value as AppSettings['web_search_engine'] })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="duckduckgo">DuckDuckGo (Free, no key)</option>
+                <option value="searxng">SearXNG (Self-hosted)</option>
+                <option value="brave">Brave Search (API key)</option>
+                <option value="tavily">Tavily (API key)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Max Results</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={settings.web_search_max_results}
+                onChange={(e) => handleSave({ web_search_max_results: Number(e.target.value) })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+            </div>
+          </div>
+          {settings.web_search_engine === 'searxng' && (
+            <input
+              value={settings.web_search_searxng_url}
+              onChange={(e) => setSettings({ ...settings, web_search_searxng_url: e.target.value })}
+              onBlur={() => handleSave({ web_search_searxng_url: settings.web_search_searxng_url })}
+              placeholder="http://192.168.1.50:8080"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+            />
+          )}
+          {(settings.web_search_engine === 'brave' || settings.web_search_engine === 'tavily') && (
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={wsApiKey}
+                onChange={(e) => setWsApiKey(e.target.value)}
+                placeholder={settings.web_search_api_key_set ? 'Key saved (enter new to replace)' : 'Enter search API key'}
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+              <button
+                onClick={async () => {
+                  await handleSave({ web_search_api_key: wsApiKey });
+                  setWsApiKey('');
+                }}
+                className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-white hover:bg-slate-700"
+              >
+                Save Key
+              </button>
+            </div>
+          )}
+          <div className="flex gap-2">
+            <input
+              value={wsTestQuery}
+              onChange={(e) => setWsTestQuery(e.target.value)}
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+            />
+            <button
+              disabled={wsTesting}
+              onClick={async () => {
+                setWsTesting(true);
+                try {
+                  const res = await api.testWebSearch(wsTestQuery);
+                  setMsg(`Web search (${res.engine}): ${res.count} results in ${res.latency_ms} ms`);
+                } catch (e) {
+                  setMsg(e instanceof Error ? e.message : String(e));
+                } finally {
+                  setWsTesting(false);
+                }
+              }}
+              className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              {wsTesting ? 'Testing...' : 'Test Web Search'}
+            </button>
           </div>
         </div>
 
