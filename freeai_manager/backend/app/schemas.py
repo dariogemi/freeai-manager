@@ -194,6 +194,15 @@ class MigrateFreeLLMAPICommitRequest(BaseModel):
     create_profiles: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class SyncFreeLLMAPIModelsRequest(BaseModel):
+    base_url: str = ""
+    email: str = ""
+    password: str = ""
+    bearer_token: str = ""
+    include_profiles: bool = True
+    hide_china_gated: bool | None = None
+
+
 class WebSearchTestRequest(BaseModel):
     query: str
     engine: WebSearchEngineType | None = None
@@ -298,6 +307,7 @@ class SettingsUpdate(BaseModel):
     frigate_poll_enabled: bool | None = None
     frigate_poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
     ha_base_url: str | None = None
+    freellmapi_url: str | None = None
     whatsapp_bridge_url: str | None = None
     whatsapp_api_key: str | None = None
     whatsapp_account_id: str | None = None

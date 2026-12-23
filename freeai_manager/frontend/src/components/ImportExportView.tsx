@@ -6,7 +6,7 @@ import type { ImportPreviewResponse, Lang, ProviderInfo } from '../types';
 
 export function ImportExportView({ lang }: { lang: Lang }) {
   const [tab, setTab] = useState<'live' | 'paste' | 'files' | 'folder' | 'share'>('live');
-  const [liveUrl, setLiveUrl] = useState('http://192.168.1.253:3001');
+  const [liveUrl, setLiveUrl] = useState('http://local-freellmapi-gateway:3001');
   const [liveEmail, setLiveEmail] = useState('');
   const [livePassword, setLivePassword] = useState('');
   const [liveToken, setLiveToken] = useState('');
@@ -29,7 +29,10 @@ export function ImportExportView({ lang }: { lang: Lang }) {
 
   useEffect(() => {
     api.getCatalog().then((c) => setProviders(c.providers)).catch(() => {});
-    api.getSettings().then((s) => setSharePath(s.share_import_dir)).catch(() => {});
+    api.getSettings().then((s) => {
+      setSharePath(s.share_import_dir);
+      if (s.freellmapi_url) setLiveUrl(s.freellmapi_url);
+    }).catch(() => {});
   }, []);
 
   const downloadJson = (data: Record<string, unknown>, filename: string) => {
@@ -60,6 +63,28 @@ export function ImportExportView({ lang }: { lang: Lang }) {
       if (res.warnings?.length) {
         setStatusMsg(res.warnings.join(' · '));
       }
+    } catch (e) {
+      setStatusMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncModelsOneClick = async () => {
+    setBusy(true);
+    setStatusMsg('');
+    try {
+      const res = await api.syncFreeLLMAPIModels({
+        base_url: liveUrl.trim(),
+        email: liveEmail.trim(),
+        password: livePassword,
+        bearer_token: liveToken.trim(),
+        include_profiles: importProfiles,
+      });
+      const warnText = res.warnings?.length ? ` · Warnings: ${res.warnings.join('; ')}` : '';
+      setStatusMsg(
+        `Synced ${res.total_models} models from ${res.source_url} (${res.imported} new, ${res.updated} updated across ${res.providers_matched.length} providers, ${res.created_pools} pools created, ${res.skipped_china_gated} china-gated skipped).${warnText}`,
+      );
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -295,13 +320,23 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                 Auto-create detected auto:* profiles (e.g. auto:ha_vision)
               </label>
             </div>
-            <button
-              onClick={handlePreviewLive}
-              disabled={busy || !liveUrl.trim()}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-            >
-              Connect &amp; {t(lang, 'preview')}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={handlePreviewLive}
+                disabled={busy || !liveUrl.trim()}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                Connect &amp; {t(lang, 'preview')}
+              </button>
+              <button
+                onClick={handleSyncModelsOneClick}
+                disabled={busy}
+                className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+              >
+                <Zap className="h-4 w-4" />
+                {t(lang, 'syncFreeLLMAPIModels')}
+              </button>
+            </div>
           </div>
         )}
 

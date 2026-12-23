@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.2
+- **1-Click FreeLLMAPI Model & Profile Sync (`POST /api/migrate/freellmapi/sync-models`):** Pull all chat/vision/tool models and virtual `auto:*` profiles directly from a running FreeLLMAPI instance (auto-discovering `http://local-freellmapi-gateway:3001` or any saved/custom URL) with a single click from **Pools & Models** or **Import / Export → FreeLLMAPI Live (1-Click)**. Merges metadata (context window, vision, tools, JSON, free tier), maps custom platforms (e.g. `agnes`) to `custom`, blocks `china_gated` providers, and keeps paid OpenRouter models disabled by default to prevent `402` errors.
+
 ## 0.4.1
 - **Fixed blank white screen after Ingress updates:** Serve `index.html` with strict `Cache-Control: no-store, no-cache, must-revalidate, max-age=0` headers (plus HTML meta directives and dark fallback body styling) so browsers never load stale HTML referencing deleted Vite hashed CSS/JS assets after upgrading the add-on.
 

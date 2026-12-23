@@ -10,6 +10,7 @@ import type {
   ModelRow,
   Pool,
   PoolCandidate,
+  SyncFreeLLMAPIModelsResult,
   VisionEvent,
   WhatsAppTarget,
 } from './types';
@@ -133,6 +134,17 @@ export const api = {
     request<{ total_discovered: number; results: Array<{ ok: boolean; provider_id: string; count: number; error?: string }> }>('api/models/discover', {
       method: 'POST',
       body: JSON.stringify({ provider_id: providerId }),
+    }),
+  syncFreeLLMAPIModels: (payload: {
+    base_url?: string;
+    email?: string;
+    password?: string;
+    bearer_token?: string;
+    include_profiles?: boolean;
+  } = {}) =>
+    request<SyncFreeLLMAPIModelsResult>('api/migrate/freellmapi/sync-models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   listAssistants: () => request<Assistant[]>('api/assistants'),

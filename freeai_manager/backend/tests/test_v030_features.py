@@ -186,3 +186,95 @@ async def test_direct_freellmapi_migrator_resolves_urls_and_profiles(client, mon
     assert commit.json()["created_pools"] == 1
     pools = {p["slug"] for p in client.get("/api/pools").json()}
     assert "auto:ha_vision" in pools
+
+
+@pytest.mark.asyncio
+async def test_sync_freellmapi_models_one_click(client, monkeypatch) -> None:
+    async def fake_get(self, url, headers=None):
+        u = str(url)
+        if u.endswith("/api/keys/providers"):
+            return httpx.Response(
+                200,
+                json={
+                    "providers": [
+                        {"id": "agnes", "baseUrl": "https://api.agnes.example/v1"},
+                        {"id": "groq", "baseUrl": "https://api.groq.com/openai/v1"},
+                        {"id": "openrouter", "baseUrl": "https://openrouter.ai/api/v1"},
+                    ]
+                },
+                request=httpx.Request("GET", url),
+            )
+        if u.endswith("/api/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "platform": "groq",
+                            "id": "llama-3.3-70b-versatile-sync",
+                            "context_window": 131072,
+                            "tools": True,
+                        },
+                        {
+                            "platform": "openrouter",
+                            "id": "google/gemma-3-27b-it:free",
+                            "vision": True,
+                            "pricing": {"prompt": "0", "completion": "0"},
+                        },
+                        {
+                            "platform": "openrouter",
+                            "id": "openai/gpt-4o-paid-test",
+                            "pricing": {"prompt": "0.005", "completion": "0.015"},
+                        },
+                        {
+                            "platform": "agnes",
+                            "id": "agnes-2.5-flash",
+                            "vision": True,
+                        },
+                        {
+                            "platform": "siliconflow_cn",
+                            "id": "qwen-cn-blocked",
+                        },
+                        {
+                            "platform": "groq",
+                            "id": "whisper-large-v3",
+                        },
+                    ]
+                },
+                request=httpx.Request("GET", url),
+            )
+        if u.endswith("/v1/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "auto:ha_vision", "name": "HA Vision"}]},
+                request=httpx.Request("GET", url),
+            )
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    res = client.post(
+        "/api/migrate/freellmapi/sync-models",
+        json={"base_url": "http://local-freellmapi-gateway:3001", "include_profiles": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["imported"] >= 3
+    assert body["created_pools"] == 1
+    assert body["skipped_china_gated"] == 1
+    assert "custom" in body["providers_matched"]
+
+    models = client.get("/api/models").json()
+    by_key = {(m["provider_id"], m["model_id"]): m for m in models}
+    assert ("custom", "agnes-2.5-flash") in by_key
+    assert by_key[("custom", "agnes-2.5-flash")]["supports_vision"] is True
+    assert ("openrouter", "openai/gpt-4o-paid-test") in by_key
+    assert by_key[("openrouter", "openai/gpt-4o-paid-test")]["enabled"] is False
+    assert ("openrouter", "google/gemma-3-27b-it:free") in by_key
+    assert by_key[("openrouter", "google/gemma-3-27b-it:free")]["enabled"] is True
+    assert ("groq", "whisper-large-v3") not in by_key
+    assert all(m["model_id"] != "auto:ha_vision" for m in models)
+
+    pools = {p["slug"] for p in client.get("/api/pools").json()}
+    assert "auto:ha_vision" in pools

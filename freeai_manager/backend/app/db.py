@@ -389,6 +389,7 @@ class Database:
             "frigate_poll_enabled": False,
             "frigate_poll_interval_sec": 15,
             "ha_base_url": "http://supervisor/core",
+            "freellmapi_url": "http://local-freellmapi-gateway:3001",
             "whatsapp_bridge_url": "http://53921abc-whatsapp-bridge:8765",
             "whatsapp_api_key_enc": "",
             "whatsapp_account_id": "default",

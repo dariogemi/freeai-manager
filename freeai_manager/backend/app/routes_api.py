@@ -47,6 +47,7 @@ from .schemas import (
     PoolCreate,
     PoolUpdate,
     SettingsUpdate,
+    SyncFreeLLMAPIModelsRequest,
     VerifyModelsRequest,
     WebSearchTestRequest,
     WhatsAppInboundWebhook,
@@ -936,6 +937,22 @@ async def migrate_freellmapi_commit(request: Request, body: MigrateFreeLLMAPICom
             include_china_gated=body.include_china_gated,
             validate_after_import=body.validate_after_import,
             create_profiles=body.create_profiles,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/migrate/freellmapi/sync-models")
+async def migrate_freellmapi_sync_models(request: Request, body: SyncFreeLLMAPIModelsRequest) -> dict[str, Any]:
+    migrator: FreeLLMAPIMigrator = request.app.state.migrator
+    try:
+        return await migrator.sync_models_from_instance(
+            body.base_url,
+            email=body.email,
+            password=body.password,
+            bearer_token=body.bearer_token,
+            include_profiles=body.include_profiles,
+            hide_china_gated=body.hide_china_gated,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

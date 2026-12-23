@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -16,6 +17,93 @@ from .importer import ImporterService
 logger = logging.getLogger(__name__)
 
 _BAD_KEY_STATUSES = {"invalid", "dead", "revoked", "expired", "disabled", "error", "unauthorized", "payment_required"}
+_FREELMMAPI_CANDIDATE_URLS = (
+    "http://local-freellmapi-gateway:3001",
+    "http://127.0.0.1:3001",
+)
+_SKIP_NON_CHAT_TOKENS = (
+    "whisper", "tts", "text-embedding", "embedding", "moderation",
+    "dall-e", "flux", "imagen", "veo", "aqa", "lyria", "audio",
+    "guard", "rerank", "sora", "realtime",
+)
+
+
+def _extract_models_list(payload: Any) -> list[dict[str, Any]]:
+    """Extract normalized model dicts from /api/models, /api/catalog, or /v1/models payloads."""
+    out: list[dict[str, Any]] = []
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if not isinstance(payload, dict):
+        return out
+    for field in ("models", "data"):
+        val = payload.get(field)
+        if isinstance(val, list):
+            out.extend(x for x in val if isinstance(x, dict))
+        elif isinstance(val, dict) and isinstance(val.get("models"), list):
+            out.extend(x for x in val["models"] if isinstance(x, dict))
+    providers = payload.get("providers")
+    if isinstance(providers, dict):
+        for plat_id, pval in providers.items():
+            if not isinstance(pval, dict):
+                continue
+            pmodels = pval.get("models")
+            if isinstance(pmodels, list):
+                for pm in pmodels:
+                    if isinstance(pm, dict):
+                        entry = dict(pm)
+                        if not entry.get("platform") and not entry.get("provider"):
+                            entry["platform"] = str(plat_id)
+                        out.append(entry)
+    return out
+
+
+def _resolve_model_entry(
+    item: dict[str, Any],
+    catalog: CatalogService,
+    provider_urls: dict[str, str],
+) -> tuple[str, str, str] | None:
+    mid = str(item.get("id") or item.get("model") or item.get("modelId") or item.get("name") or "").strip()
+    if not mid:
+        return None
+    mid_low = mid.lower()
+    if mid_low == "auto" or mid_low.startswith("auto:"):
+        return None
+
+    raw_plat = str(
+        item.get("platform")
+        or item.get("provider")
+        or item.get("provider_id")
+        or item.get("owned_by")
+        or ""
+    ).strip()
+    if not raw_plat or raw_plat.lower() in ("freellmapi", "system", "proxy"):
+        if ":" in mid:
+            left, right = mid.split(":", 1)
+            if left.lower() != "free" and right and (
+                catalog.resolve_provider_id(left) or left.lower() in provider_urls
+            ):
+                raw_plat, mid = left, right
+        elif "/" in mid:
+            left, right = mid.split("/", 1)
+            if right and (catalog.resolve_provider_id(left) or left.lower() in provider_urls):
+                raw_plat, mid = left, right
+
+    plat_low = raw_plat.strip().lower()
+    resolved_pid = catalog.resolve_provider_id(plat_low) if plat_low else None
+    if resolved_pid == "google_ai_studio" and mid.startswith("models/"):
+        mid = mid.removeprefix("models/")
+
+    display_name = str(item.get("display_name") or item.get("displayName") or item.get("name") or mid).strip()
+    return (plat_low, mid, display_name)
+
+
+def _extract_bool_opt(item: dict[str, Any], caps: dict[str, Any], *keys: str) -> bool | None:
+    for k in keys:
+        if k in item and item[k] is not None:
+            return bool(item[k])
+        if k in caps and caps[k] is not None:
+            return bool(caps[k])
+    return None
 
 
 def _normalize_base_url(raw: str) -> str:
@@ -297,3 +385,306 @@ class FreeLLMAPIMigrator:
             created_pools += 1
         res["created_pools"] = created_pools
         return res
+
+    async def sync_models_from_instance(
+        self,
+        base_url: str = "",
+        *,
+        email: str = "",
+        password: str = "",
+        bearer_token: str = "",
+        include_profiles: bool = True,
+        hide_china_gated: bool | None = None,
+    ) -> dict[str, Any]:
+        """1-click sync of all chat/vision/tool models and auto:* profiles from a running FreeLLMAPI instance."""
+        hide_cn = (
+            bool(self.db.get_setting("hide_china_gated", True))
+            if hide_china_gated is None
+            else hide_china_gated
+        )
+
+        if base_url.strip():
+            candidates = [_normalize_base_url(base_url)]
+        else:
+            saved = str(self.db.get_setting("freellmapi_url", "") or "").strip().rstrip("/")
+            candidates = []
+            for cand in (saved, *_FREELMMAPI_CANDIDATE_URLS):
+                if cand and cand not in candidates:
+                    candidates.append(cand)
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if bearer_token.strip():
+            headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+
+        warnings: list[str] = []
+        root = ""
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            for cand in candidates:
+                for probe_ep in ("/v1/models", "/api/models", "/health"):
+                    try:
+                        resp = await client.get(f"{cand}{probe_ep}", headers=headers)
+                        if resp.status_code < 500:
+                            root = cand
+                            break
+                    except Exception:
+                        continue
+                if root:
+                    break
+
+            if not root:
+                raise ValueError(
+                    "Could not reach FreeLLMAPI at any candidate URL; enter its URL manually."
+                )
+
+            self.db.set_setting("freellmapi_url", root)
+
+            if email.strip() and password:
+                try:
+                    resp = await client.post(
+                        f"{root}/api/auth/login",
+                        json={"email": email.strip(), "password": password},
+                    )
+                    if resp.status_code < 400:
+                        data = resp.json() if resp.content else {}
+                        tok = str(
+                            data.get("token")
+                            or data.get("accessToken")
+                            or data.get("access_token")
+                            or ""
+                        ).strip()
+                        if tok:
+                            headers["Authorization"] = f"Bearer {tok}"
+                    else:
+                        warnings.append(f"Login returned HTTP {resp.status_code}; continuing without session token")
+                except Exception as exc:
+                    warnings.append(f"Login failed: {exc}")
+
+            provider_urls: dict[str, str] = {}
+            for ep in ("/api/keys/providers", "/api/providers"):
+                try:
+                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    if resp.status_code == 200:
+                        found = _extract_provider_urls(resp.json())
+                        provider_urls.update(found)
+                        if found:
+                            break
+                except Exception:
+                    continue
+
+            raw_items: list[dict[str, Any]] = []
+            detected_profiles: list[dict[str, Any]] = []
+            seen_profiles: set[str] = set()
+            existing_slugs = {r["slug"] for r in self.db.fetch_all("SELECT slug FROM pools")}
+
+            for ep in ("/api/models", "/api/catalog", "/v1/models"):
+                try:
+                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    if resp.status_code != 200:
+                        if resp.status_code in (401, 403):
+                            warnings.append(f"{ep} returned HTTP {resp.status_code} (login or Bearer token may be needed)")
+                        continue
+                    payload = resp.json()
+                    extracted = _extract_models_list(payload)
+                    raw_items.extend(extracted)
+                    if include_profiles and ep == "/v1/models":
+                        for m in extracted:
+                            mid = str(m.get("id") or "").strip()
+                            if mid.startswith("auto:") and mid not in existing_slugs and mid not in seen_profiles:
+                                seen_profiles.add(mid)
+                                slug_tail = mid.split(":", 1)[1].lower()
+                                detected_profiles.append(
+                                    {
+                                        "slug": mid,
+                                        "name": str(m.get("name") or slug_tail.replace("_", " ").title()),
+                                        "require_vision": "vision" in slug_tail,
+                                        "require_tools": "assist" in slug_tail or "agent" in slug_tail,
+                                        "strategy": "fastest" if ("assist" in slug_tail or "fast" in slug_tail) else "balanced",
+                                    }
+                                )
+                except Exception as exc:
+                    warnings.append(f"Failed fetching {ep}: {exc}")
+
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        skipped_china_gated = 0
+        providers_matched: set[str] = set()
+
+        for item in raw_items:
+            resolved = _resolve_model_entry(item, self.catalog, provider_urls)
+            if resolved is None:
+                continue
+            raw_plat, mid, display_name = resolved
+            mid_low = mid.lower()
+            if any(tok in mid_low for tok in _SKIP_NON_CHAT_TOKENS):
+                continue
+
+            if self.catalog.is_china_gated(raw_plat, provider_urls.get(raw_plat, "")):
+                if hide_cn:
+                    skipped_china_gated += 1
+                    continue
+
+            provider_id = self.catalog.resolve_provider_id(raw_plat) or "custom"
+            meta = self.catalog.lookup_model_meta(provider_id, mid)
+            caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+
+            ctx_raw = (
+                item.get("context_window")
+                or item.get("contextWindow")
+                or item.get("context_length")
+                or item.get("max_tokens")
+                or meta.get("context_window")
+                or 0
+            )
+            try:
+                ctx = int(ctx_raw or 0)
+            except (TypeError, ValueError):
+                ctx = 0
+
+            vision_opt = _extract_bool_opt(item, caps, "vision", "supports_vision", "supportsVision")
+            tools_opt = _extract_bool_opt(item, caps, "tools", "supports_tools", "supportsTools", "function_calling")
+            json_opt = _extract_bool_opt(item, caps, "json", "supports_json", "supportsJson")
+
+            supports_vision = vision_opt if vision_opt is not None else bool(meta.get("supports_vision"))
+            supports_tools = tools_opt if tools_opt is not None else bool(meta.get("supports_tools", True))
+            supports_json = json_opt if json_opt is not None else bool(meta.get("supports_json", True))
+
+            pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else None
+            if provider_id == "openrouter":
+                if pricing is not None:
+                    try:
+                        is_free = float(pricing.get("prompt", 1)) == 0.0 and float(pricing.get("completion", 1)) == 0.0
+                    except (TypeError, ValueError):
+                        is_free = mid_low.endswith(":free")
+                else:
+                    is_free = mid_low.endswith(":free")
+                enabled = 1 if is_free else 0
+            else:
+                explicit_free = _extract_bool_opt(item, caps, "is_free", "free")
+                if pricing is not None:
+                    try:
+                        is_free = float(pricing.get("prompt", 1)) == 0.0 and float(pricing.get("completion", 1)) == 0.0
+                    except (TypeError, ValueError):
+                        is_free = bool(meta.get("is_free") or mid_low.endswith(":free"))
+                elif explicit_free is not None:
+                    is_free = explicit_free
+                else:
+                    provider = self.catalog.get_provider(provider_id)
+                    prov_free = (provider or {}).get("tier") in ("free_permanent", "free_trial", "local")
+                    is_free = bool(meta.get("is_free") or prov_free or mid_low.endswith(":free"))
+                enabled = 1
+
+            key = (provider_id, mid)
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = {
+                    "provider_id": provider_id,
+                    "model_id": mid,
+                    "display_name": display_name,
+                    "supports_vision": supports_vision,
+                    "supports_tools": supports_tools,
+                    "supports_json": supports_json,
+                    "context_window": ctx,
+                    "is_free": is_free,
+                    "enabled": enabled,
+                }
+            else:
+                if len(display_name) > len(existing["display_name"]):
+                    existing["display_name"] = display_name
+                existing["supports_vision"] = bool(existing["supports_vision"] or supports_vision)
+                existing["supports_tools"] = bool(existing["supports_tools"] or supports_tools)
+                existing["supports_json"] = bool(existing["supports_json"] or supports_json)
+                if ctx > int(existing["context_window"]):
+                    existing["context_window"] = ctx
+                if provider_id == "openrouter":
+                    # Keep stricter paid detection if pricing showed non-zero
+                    if pricing is not None and not is_free:
+                        existing["is_free"] = False
+                        existing["enabled"] = 0
+                else:
+                    existing["is_free"] = bool(existing["is_free"] or is_free)
+
+            providers_matched.add(provider_id)
+
+        imported = 0
+        updated = 0
+        now = time.time()
+        with self.db.transaction() as conn:
+            for entry in merged.values():
+                already = conn.execute(
+                    "SELECT id FROM models WHERE provider_id = ? AND model_id = ?",
+                    (entry["provider_id"], entry["model_id"]),
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO models (
+                        provider_id, model_id, display_name,
+                        supports_vision, supports_tools, supports_json,
+                        context_window, is_free, enabled, source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'freellmapi', ?)
+                    ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                        display_name=excluded.display_name,
+                        supports_vision=excluded.supports_vision,
+                        supports_tools=excluded.supports_tools,
+                        supports_json=excluded.supports_json,
+                        context_window=CASE WHEN excluded.context_window > 0 THEN excluded.context_window ELSE models.context_window END,
+                        is_free=excluded.is_free,
+                        enabled=CASE WHEN excluded.provider_id = 'openrouter' AND excluded.is_free = 0 THEN 0 ELSE models.enabled END,
+                        source='freellmapi',
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        entry["provider_id"],
+                        entry["model_id"],
+                        entry["display_name"],
+                        1 if entry["supports_vision"] else 0,
+                        1 if entry["supports_tools"] else 0,
+                        1 if entry["supports_json"] else 0,
+                        int(entry["context_window"]),
+                        1 if entry["is_free"] else 0,
+                        int(entry["enabled"]),
+                        now,
+                    ),
+                )
+                if already:
+                    updated += 1
+                else:
+                    imported += 1
+
+        created_pools = 0
+        if include_profiles:
+            for prof in detected_profiles:
+                slug = str(prof.get("slug") or "").strip().lower()
+                if not slug.startswith("auto:"):
+                    slug = f"auto:{re.sub(r'[^a-z0-9_-]+', '_', slug).strip('_')}"
+                if slug == "auto:" or self.db.fetch_one("SELECT id FROM pools WHERE slug = ?", (slug,)):
+                    continue
+                self.db.execute(
+                    """
+                    INSERT INTO pools (
+                        slug, name, description, strategy, require_vision, require_tools,
+                        require_json, free_only, smart_prompt_routing, web_search_mode,
+                        allowed_providers_json, excluded_providers_json, preferred_models_json,
+                        strict_models, enabled, is_system
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 'off', '[]', '[]', '[]', 0, 1, 0)
+                    """,
+                    (
+                        slug,
+                        str(prof.get("name") or slug),
+                        "Migrated automatically from FreeLLMAPI",
+                        str(prof.get("strategy") or "balanced"),
+                        1 if prof.get("require_vision") else 0,
+                        1 if prof.get("require_tools") else 0,
+                    ),
+                )
+                created_pools += 1
+
+        return {
+            "ok": True,
+            "source_url": root,
+            "imported": imported,
+            "updated": updated,
+            "total_models": imported + updated,
+            "providers_matched": sorted(providers_matched),
+            "created_pools": created_pools,
+            "skipped_china_gated": skipped_china_gated,
+            "warnings": warnings,
+        }

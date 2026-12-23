@@ -250,6 +250,7 @@ export interface AppSettings {
   frigate_poll_enabled: boolean;
   frigate_poll_interval_sec: number;
   ha_base_url: string;
+  freellmapi_url?: string;
   whatsapp_bridge_url: string;
   whatsapp_api_key_set: boolean;
   whatsapp_account_id: string;
@@ -314,4 +315,16 @@ export interface WhatsAppTarget {
   id: string;
   name: string;
   type: 'group_id' | 'number';
+}
+
+export interface SyncFreeLLMAPIModelsResult {
+  ok: boolean;
+  source_url: string;
+  imported: number;
+  updated: number;
+  total_models: number;
+  providers_matched: string[];
+  created_pools: number;
+  skipped_china_gated: number;
+  warnings: string[];
 }

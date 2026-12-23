@@ -15,6 +15,7 @@ import {
   Trash2,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
@@ -53,6 +54,7 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
   const [filterFree, setFilterFree] = useState(false);
 
   const [discovering, setDiscovering] = useState(false);
+  const [syncingFreeLLM, setSyncingFreeLLM] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [msg, setMsg] = useState('');
   const [newSlug, setNewSlug] = useState('');
@@ -159,6 +161,23 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
     }
   };
 
+  const handleSyncFreeLLMAPI = async () => {
+    setSyncingFreeLLM(true);
+    setMsg('');
+    try {
+      const res = await api.syncFreeLLMAPIModels({ include_profiles: true });
+      const warnText = res.warnings?.length ? ` · Warnings: ${res.warnings.join('; ')}` : '';
+      setMsg(
+        `FreeLLMAPI sync (${res.source_url}): ${res.imported} imported, ${res.updated} updated across ${res.providers_matched.length} providers · ${res.created_pools} pools created · ${res.skipped_china_gated} china-gated skipped.${warnText}`,
+      );
+      await load();
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncingFreeLLM(false);
+    }
+  };
+
   const handleVerify = async () => {
     setVerifying(true);
     setMsg('');
@@ -247,6 +266,14 @@ export function PoolsModelsView({ lang }: { lang: Lang }) {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <button
+            onClick={handleSyncFreeLLMAPI}
+            disabled={syncingFreeLLM}
+            className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+          >
+            <Zap className={`h-4 w-4 ${syncingFreeLLM ? 'animate-pulse' : ''}`} />
+            {t(lang, 'syncFreeLLMAPIModels')}
+          </button>
           <button
             onClick={handleVerify}
             disabled={verifying}
