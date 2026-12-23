@@ -363,3 +363,58 @@ async def test_freellmapi_preview_uses_reauth_password_header_for_export(client,
     assert data["summary"]["unknown_provider"] == 0
     providers = {i["provider_id"] for i in data["items"]}
     assert providers == {"agnes", "custom"}
+
+
+@pytest.mark.asyncio
+async def test_freellmapi_saved_credentials_reused_by_one_click_sync(client, monkeypatch) -> None:
+    upd = client.patch(
+        "/api/settings",
+        json={
+            "freellmapi_url": "http://192.168.1.253:3001",
+            "freellmapi_email": "saved-admin@example.com",
+            "freellmapi_password": "SavedPassword#1",
+            "freellmapi_api_key": "fl_proxy_saved_token_999",
+        },
+    )
+    assert upd.status_code == 200
+    s = upd.json()
+    assert s["freellmapi_password_set"] is True
+    assert s["freellmapi_api_key_set"] is True
+    assert "SavedPassword#1" not in json.dumps(s)
+    assert "fl_proxy_saved_token_999" not in json.dumps(s)
+
+    seen_login = {}
+    seen_bearer = []
+
+    async def fake_post(self, url, json=None, headers=None):
+        if str(url).endswith("/api/auth/login"):
+            seen_login.update(json or {})
+            return httpx.Response(200, json={"token": "adm_tok_xyz"}, request=httpx.Request("POST", url))
+        return httpx.Response(404, request=httpx.Request("POST", url))
+
+    async def fake_get(self, url, headers=None):
+        u = str(url)
+        auth = (headers or {}).get("Authorization", "")
+        if u.endswith("/v1/models"):
+            seen_bearer.append(auth)
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "groq/llama-3.3-70b-saved-cred", "owned_by": "groq"}]},
+                request=httpx.Request("GET", url),
+            )
+        if u.endswith("/api/keys/providers"):
+            return httpx.Response(200, json={"providers": []}, request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    # Empty body — identical to clicking '1-Click FreeLLMAPI Models' in Pools & Models
+    res = client.post("/api/migrate/freellmapi/sync-models", json={})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["source_url"] == "http://192.168.1.253:3001"
+    assert seen_login == {"email": "saved-admin@example.com", "password": "SavedPassword#1"}
+    assert "Bearer fl_proxy_saved_token_999" in seen_bearer
+    assert any(m["model_id"] == "llama-3.3-70b-saved-cred" for m in client.get("/api/models").json())

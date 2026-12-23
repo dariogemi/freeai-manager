@@ -251,6 +251,9 @@ export interface AppSettings {
   frigate_poll_interval_sec: number;
   ha_base_url: string;
   freellmapi_url?: string;
+  freellmapi_email?: string;
+  freellmapi_password_set?: boolean;
+  freellmapi_api_key_set?: boolean;
   whatsapp_bridge_url: string;
   whatsapp_api_key_set: boolean;
   whatsapp_account_id: string;

@@ -996,8 +996,12 @@ async def get_settings(request: Request) -> dict[str, Any]:
     settings = db.get_all_settings()
     enc_ws_key = str(settings.pop("web_search_api_key_enc", "") or "")
     enc_wa_key = str(settings.pop("whatsapp_api_key_enc", "") or "")
+    enc_fl_pw = str(settings.pop("freellmapi_password_enc", "") or "")
+    enc_fl_key = str(settings.pop("freellmapi_api_key_enc", "") or "")
     settings["web_search_api_key_set"] = bool(enc_ws_key)
     settings["whatsapp_api_key_set"] = bool(enc_wa_key)
+    settings["freellmapi_password_set"] = bool(enc_fl_pw)
+    settings["freellmapi_api_key_set"] = bool(enc_fl_key)
     settings["share_import_dir"] = str(request.app.state.settings.share_import_dir)
     settings["catalog_version"] = request.app.state.catalog.version
     settings["version"] = __version__
@@ -1015,6 +1019,12 @@ async def update_settings(request: Request, body: SettingsUpdate) -> dict[str, A
     if "whatsapp_api_key" in updates:
         raw_wa = str(updates.pop("whatsapp_api_key") or "").strip()
         db.set_setting("whatsapp_api_key_enc", vault.encrypt(raw_wa) if raw_wa else "")
+    if "freellmapi_password" in updates:
+        raw_fpw = str(updates.pop("freellmapi_password") or "")
+        db.set_setting("freellmapi_password_enc", vault.encrypt(raw_fpw) if raw_fpw else "")
+    if "freellmapi_api_key" in updates:
+        raw_fkey = str(updates.pop("freellmapi_api_key") or "").strip()
+        db.set_setting("freellmapi_api_key_enc", vault.encrypt(raw_fkey) if raw_fkey else "")
     for k, v in updates.items():
         db.set_setting(k, v)
     return await get_settings(request)

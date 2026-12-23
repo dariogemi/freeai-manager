@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.1
+- **Encrypted FreeLLMAPI Credentials in App Settings:** Persist FreeLLMAPI URL, Admin Email, AES-256-GCM encrypted Admin Password, and encrypted Proxy API Key (`Bearer Token`) in app settings (manageable from **Settings → FreeLLMAPI Connection** or auto-saved from **Import / Export → FreeLLMAPI Live**). **1-Click FreeLLMAPI Models** in **Pools & Models** now reuses the saved credentials automatically without re-entering them.
+
 ## 0.5.0
 - **Auto-Resolve 55+ FreeLLMAPI Platforms & Native `agnes` Provider:** Upgraded `catalog/providers.json` to `1.1.0` with **Agnes AI** (`agnes-2.5-flash` vision) as a first-class global free provider, automatic OpenAI-compatible base URL mapping (`freellmapi_compat_urls`) for 58 global FreeLLMAPI platforms (`airforce`, `pollinations`, `requesty`, `navy`, `novai`, `lucidity`, `orcarouter`, etc.), clean skipping of non-chat search/TTS/media platforms (`tavily`, `firecrawl`, `speechify`, etc.), and expanded China-gated blocklist (`radeon`, `longcat`, `zhipu`).
 - **True 1-Click Unmasked FreeLLMAPI Export (`x-reauth-password`):** Live migrator now sends FreeLLMAPI's official `x-reauth-password` header to `GET /api/keys/export?format=json&healthy=...` when Admin Email + Password are provided, importing unmasked keys directly without manually pasting JSON.

@@ -56,7 +56,7 @@ def create_app(settings: Settings | None = None, *, enable_background_workers: b
         catalog = CatalogService(cfg, db, vault)
         health = HealthChecker(db, catalog, max_concurrency=cfg.max_probe_concurrency)
         importer = ImporterService(db, vault, catalog, health, cfg.share_import_dir)
-        migrator = FreeLLMAPIMigrator(db, catalog, importer)
+        migrator = FreeLLMAPIMigrator(db, vault, catalog, importer)
         web_search = WebSearchService(db, vault)
         router_engine = RouterEngine(
             db,

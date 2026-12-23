@@ -183,7 +183,14 @@ export const api = {
     ),
 
   getSettings: () => request<AppSettings>('api/settings'),
-  updateSettings: (payload: Partial<AppSettings> & { web_search_api_key?: string; whatsapp_api_key?: string }) =>
+  updateSettings: (
+    payload: Partial<AppSettings> & {
+      web_search_api_key?: string;
+      whatsapp_api_key?: string;
+      freellmapi_password?: string;
+      freellmapi_api_key?: string;
+    },
+  ) =>
     request<AppSettings>('api/settings', { method: 'PATCH', body: JSON.stringify(payload) }),
   generateGatewayKey: () => request<{ gateway_api_key: string }>('api/settings/generate-gateway-key', { method: 'POST' }),
 

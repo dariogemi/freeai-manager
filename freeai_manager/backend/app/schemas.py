@@ -308,6 +308,9 @@ class SettingsUpdate(BaseModel):
     frigate_poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
     ha_base_url: str | None = None
     freellmapi_url: str | None = None
+    freellmapi_email: str | None = None
+    freellmapi_password: str | None = None
+    freellmapi_api_key: str | None = None
     whatsapp_bridge_url: str | None = None
     whatsapp_api_key: str | None = None
     whatsapp_account_id: str | None = None

@@ -11,6 +11,8 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
   const [wsApiKey, setWsApiKey] = useState('');
   const [wsTestQuery, setWsTestQuery] = useState('latest Home Assistant release');
   const [wsTesting, setWsTesting] = useState(false);
+  const [flPassword, setFlPassword] = useState('');
+  const [flApiKey, setFlApiKey] = useState('');
 
   const load = async () => setSettings(await api.getSettings());
 
@@ -18,7 +20,13 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
     load().catch((e) => setMsg(String(e)));
   }, []);
 
-  const handleSave = async (patch: Partial<AppSettings> & { web_search_api_key?: string }) => {
+  const handleSave = async (
+    patch: Partial<AppSettings> & {
+      web_search_api_key?: string;
+      freellmapi_password?: string;
+      freellmapi_api_key?: string;
+    },
+  ) => {
     const updated = await api.updateSettings(patch);
     setSettings(updated);
     setMsg('Settings updated.');
@@ -136,6 +144,82 @@ export function SettingsView({ lang, onLangChange }: { lang: Lang; onLangChange:
               </button>
             )}
           </div>
+        </div>
+
+        <div className="space-y-3 border-t border-slate-800 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium text-white">
+              <KeyRound className="h-4 w-4 text-violet-400" />
+              FreeLLMAPI Connection (Encrypted)
+            </div>
+            <div className="flex gap-2 text-[10px]">
+              {settings.freellmapi_password_set && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300">Password saved ✓</span>
+              )}
+              {settings.freellmapi_api_key_set && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300">API key saved ✓</span>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-slate-400">
+            Stored encrypted with AES-256-GCM so <strong>1-Click FreeLLMAPI Models</strong> (in Pools &amp; Models) and live migration reuse them automatically.
+          </p>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">FreeLLMAPI URL</label>
+              <input
+                value={settings.freellmapi_url || ''}
+                onChange={(e) => setSettings({ ...settings, freellmapi_url: e.target.value })}
+                placeholder="http://local-freellmapi-gateway:3001"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Admin Email</label>
+              <input
+                value={settings.freellmapi_email || ''}
+                onChange={(e) => setSettings({ ...settings, freellmapi_email: e.target.value })}
+                placeholder="ops@example.com"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Admin Password</label>
+              <input
+                type="password"
+                value={flPassword}
+                onChange={(e) => setFlPassword(e.target.value)}
+                placeholder={settings.freellmapi_password_set ? 'Password saved (enter new to replace)' : 'Enter admin password'}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Proxy API Key (Bearer Token)</label>
+              <input
+                type="password"
+                value={flApiKey}
+                onChange={(e) => setFlApiKey(e.target.value)}
+                placeholder={settings.freellmapi_api_key_set ? 'API key saved (enter new to replace)' : 'Enter Proxy API key'}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+            </div>
+          </div>
+          <button
+            onClick={async () => {
+              const patch: Partial<AppSettings> & { freellmapi_password?: string; freellmapi_api_key?: string } = {
+                freellmapi_url: (settings.freellmapi_url || '').trim(),
+                freellmapi_email: (settings.freellmapi_email || '').trim(),
+              };
+              if (flPassword) patch.freellmapi_password = flPassword;
+              if (flApiKey.trim()) patch.freellmapi_api_key = flApiKey.trim();
+              await handleSave(patch);
+              setFlPassword('');
+              setFlApiKey('');
+            }}
+            className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-medium text-white hover:bg-violet-500"
+          >
+            Save FreeLLMAPI Credentials
+          </button>
         </div>
 
         <div className="space-y-3 border-t border-slate-800 pt-4">

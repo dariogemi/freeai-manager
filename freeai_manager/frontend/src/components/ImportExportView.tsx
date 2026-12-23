@@ -11,6 +11,8 @@ export function ImportExportView({ lang }: { lang: Lang }) {
   const [livePassword, setLivePassword] = useState('');
   const [liveToken, setLiveToken] = useState('');
   const [livePairedJson, setLivePairedJson] = useState('');
+  const [flPasswordSet, setFlPasswordSet] = useState(false);
+  const [flApiKeySet, setFlApiKeySet] = useState(false);
   const [onlyHealthy, setOnlyHealthy] = useState(true);
   const [importProfiles, setImportProfiles] = useState(true);
   const [rawContent, setRawContent] = useState('');
@@ -27,12 +29,21 @@ export function ImportExportView({ lang }: { lang: Lang }) {
   const [statusMsg, setStatusMsg] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const loadSavedSettings = () =>
+    api
+      .getSettings()
+      .then((s) => {
+        setSharePath(s.share_import_dir);
+        if (s.freellmapi_url) setLiveUrl(s.freellmapi_url);
+        if (s.freellmapi_email) setLiveEmail(s.freellmapi_email);
+        setFlPasswordSet(Boolean(s.freellmapi_password_set));
+        setFlApiKeySet(Boolean(s.freellmapi_api_key_set));
+      })
+      .catch(() => {});
+
   useEffect(() => {
     api.getCatalog().then((c) => setProviders(c.providers)).catch(() => {});
-    api.getSettings().then((s) => {
-      setSharePath(s.share_import_dir);
-      if (s.freellmapi_url) setLiveUrl(s.freellmapi_url);
-    }).catch(() => {});
+    loadSavedSettings();
   }, []);
 
   const downloadJson = (data: Record<string, unknown>, filename: string) => {
@@ -60,6 +71,7 @@ export function ImportExportView({ lang }: { lang: Lang }) {
       });
       setPreview(res);
       setOverrides({});
+      loadSavedSettings();
       if (res.warnings?.length) {
         setStatusMsg(res.warnings.join(' · '));
       } else {
@@ -89,6 +101,30 @@ export function ImportExportView({ lang }: { lang: Lang }) {
       setStatusMsg(
         `Synced ${res.total_models} models from ${res.source_url} (${res.imported} new, ${res.updated} updated across ${res.providers_matched.length} providers, ${res.created_pools} pools created, ${res.skipped_china_gated} china-gated skipped).${warnText}`,
       );
+      loadSavedSettings();
+    } catch (e) {
+      setStatusMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveFreeLLMAPICreds = async () => {
+    setBusy(true);
+    setStatusMsg('');
+    try {
+      const patch: { freellmapi_url?: string; freellmapi_email?: string; freellmapi_password?: string; freellmapi_api_key?: string } = {
+        freellmapi_url: liveUrl.trim(),
+        freellmapi_email: liveEmail.trim(),
+      };
+      if (livePassword) patch.freellmapi_password = livePassword;
+      if (liveToken.trim()) patch.freellmapi_api_key = liveToken.trim();
+      const updated = await api.updateSettings(patch);
+      setFlPasswordSet(Boolean(updated.freellmapi_password_set));
+      setFlApiKeySet(Boolean(updated.freellmapi_api_key_set));
+      setLivePassword('');
+      setLiveToken('');
+      setStatusMsg('FreeLLMAPI credentials saved encrypted in app settings.');
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -273,12 +309,15 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Bearer Token (optional)</label>
+                <label className="mb-1 flex items-center justify-between text-xs text-slate-400">
+                  <span>Bearer Token (optional)</span>
+                  {flApiKeySet && <span className="text-[10px] text-emerald-400">Saved ✓</span>}
+                </label>
                 <input
                   type="password"
                   value={liveToken}
                   onChange={(e) => setLiveToken(e.target.value)}
-                  placeholder="Proxy API key (for /v1/models) or Admin JWT"
+                  placeholder={flApiKeySet ? 'Saved in app (leave blank to reuse, or enter new)' : 'Proxy API key (for /v1/models) or Admin JWT'}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 />
               </div>
@@ -292,12 +331,15 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">Admin Password (optional)</label>
+                <label className="mb-1 flex items-center justify-between text-xs text-slate-400">
+                  <span>Admin Password (optional)</span>
+                  {flPasswordSet && <span className="text-[10px] text-emerald-400">Saved ✓</span>}
+                </label>
                 <input
                   type="password"
                   value={livePassword}
                   onChange={(e) => setLivePassword(e.target.value)}
-                  placeholder="••••••••"
+                  placeholder={flPasswordSet ? 'Saved in app (leave blank to reuse, or enter new)' : '••••••••'}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 />
               </div>
@@ -356,6 +398,13 @@ export function ImportExportView({ lang }: { lang: Lang }) {
               >
                 <Zap className="h-4 w-4" />
                 {t(lang, 'syncFreeLLMAPIModels')}
+              </button>
+              <button
+                onClick={handleSaveFreeLLMAPICreds}
+                disabled={busy}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                Save Credentials
               </button>
             </div>
           </div>

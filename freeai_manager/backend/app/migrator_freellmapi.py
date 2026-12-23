@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from .catalog_service import CatalogService
+from .crypto import KeyVault
 from .db import Database
 from .importer import ImporterService
 
@@ -89,6 +90,10 @@ def _resolve_model_entry(
                 raw_plat, mid = left, right
 
     plat_low = raw_plat.strip().lower()
+    if plat_low and "/" in mid:
+        left, right = mid.split("/", 1)
+        if right and left.strip().lower() == plat_low:
+            mid = right
     resolved_pid = catalog.resolve_provider_id(plat_low) if plat_low else None
     if resolved_pid == "google_ai_studio" and mid.startswith("models/"):
         mid = mid.removeprefix("models/")
@@ -169,14 +174,60 @@ def _status_is_healthy(item: dict[str, Any]) -> bool:
 class FreeLLMAPIMigrator:
     """Connects directly to a local FreeLLMAPI instance to migrate keys, base URLs, and auto:* profiles."""
 
-    def __init__(self, db: Database, catalog: CatalogService, importer: ImporterService) -> None:
+    def __init__(self, db: Database, vault: KeyVault, catalog: CatalogService, importer: ImporterService) -> None:
         self.db = db
+        self.vault = vault
         self.catalog = catalog
         self.importer = importer
 
-    async def preview_from_instance(
+    def _decrypt_setting(self, key: str) -> str:
+        enc = str(self.db.get_setting(key, "") or "").strip()
+        if not enc:
+            return ""
+        try:
+            return self.vault.decrypt(enc)
+        except Exception:
+            return ""
+
+    def _resolve_and_persist_credentials(
         self,
         base_url: str,
+        email: str,
+        password: str,
+        bearer_token: str,
+    ) -> tuple[str, str, str, str]:
+        raw_url = (base_url or "").strip().rstrip("/")
+        if raw_url:
+            resolved_url = _normalize_base_url(raw_url)
+            self.db.set_setting("freellmapi_url", resolved_url)
+        else:
+            resolved_url = str(self.db.get_setting("freellmapi_url", "") or "").strip().rstrip("/")
+
+        raw_email = (email or "").strip()
+        if raw_email:
+            self.db.set_setting("freellmapi_email", raw_email)
+            resolved_email = raw_email
+        else:
+            resolved_email = str(self.db.get_setting("freellmapi_email", "") or "").strip()
+
+        if password:
+            self.db.set_setting("freellmapi_password_enc", self.vault.encrypt(password))
+            resolved_password = password
+        else:
+            resolved_password = self._decrypt_setting("freellmapi_password_enc")
+
+        raw_token = (bearer_token or "").strip()
+        if raw_token:
+            self.db.set_setting("freellmapi_api_key_enc", self.vault.encrypt(raw_token))
+            resolved_token = raw_token
+        else:
+            resolved_token = self._decrypt_setting("freellmapi_api_key_enc").strip()
+
+        return resolved_url, resolved_email, resolved_password, resolved_token
+
+    async def preview_from_instance(
+        self,
+        base_url: str = "",
         *,
         email: str = "",
         password: str = "",
@@ -186,10 +237,13 @@ class FreeLLMAPIMigrator:
         import_profiles: bool = True,
         hide_china_gated: bool | None = None,
     ) -> dict[str, Any]:
-        root = _normalize_base_url(base_url)
+        resolved_url, email, password, bearer_token = self._resolve_and_persist_credentials(
+            base_url, email, password, bearer_token
+        )
+        root = _normalize_base_url(resolved_url or _FREELMMAPI_CANDIDATE_URLS[0])
         proxy_headers: dict[str, str] = {"Accept": "application/json"}
-        if bearer_token.strip():
-            proxy_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+        if bearer_token:
+            proxy_headers["Authorization"] = f"Bearer {bearer_token}"
         admin_headers: dict[str, str] = dict(proxy_headers)
 
         warnings: list[str] = []
@@ -439,18 +493,20 @@ class FreeLLMAPIMigrator:
             else hide_china_gated
         )
 
+        saved_url, email, password, bearer_token = self._resolve_and_persist_credentials(
+            base_url, email, password, bearer_token
+        )
         if base_url.strip():
             candidates = [_normalize_base_url(base_url)]
         else:
-            saved = str(self.db.get_setting("freellmapi_url", "") or "").strip().rstrip("/")
             candidates = []
-            for cand in (saved, *_FREELMMAPI_CANDIDATE_URLS):
+            for cand in (saved_url, *_FREELMMAPI_CANDIDATE_URLS):
                 if cand and cand not in candidates:
                     candidates.append(cand)
 
         proxy_headers: dict[str, str] = {"Accept": "application/json"}
-        if bearer_token.strip():
-            proxy_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+        if bearer_token:
+            proxy_headers["Authorization"] = f"Bearer {bearer_token}"
         admin_headers: dict[str, str] = dict(proxy_headers)
 
         warnings: list[str] = []
