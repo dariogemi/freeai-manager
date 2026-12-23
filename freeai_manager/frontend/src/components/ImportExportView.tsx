@@ -62,6 +62,10 @@ export function ImportExportView({ lang }: { lang: Lang }) {
       setOverrides({});
       if (res.warnings?.length) {
         setStatusMsg(res.warnings.join(' · '));
+      } else {
+        setStatusMsg(
+          `Connected to ${res.source_url || liveUrl.trim()}: ${res.summary.new} new keys, ${res.summary.duplicate} duplicates, ${res.detected_profiles?.length || 0} profiles detected.`,
+        );
       }
     } catch (e) {
       setStatusMsg(e instanceof Error ? e.message : String(e));
@@ -274,7 +278,7 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                   type="password"
                   value={liveToken}
                   onChange={(e) => setLiveToken(e.target.value)}
-                  placeholder="Optional admin/API token"
+                  placeholder="Proxy API key (for /v1/models) or Admin JWT"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 />
               </div>
@@ -326,7 +330,7 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                 disabled={busy || !liveUrl.trim()}
                 className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                Connect &amp; {t(lang, 'preview')}
+                {busy ? 'Connecting...' : <>Connect &amp; {t(lang, 'preview')}</>}
               </button>
               <button
                 onClick={handleSyncModelsOneClick}

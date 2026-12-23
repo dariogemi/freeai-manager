@@ -278,3 +278,33 @@ async def test_sync_freellmapi_models_one_click(client, monkeypatch) -> None:
 
     pools = {p["slug"] for p in client.get("/api/pools").json()}
     assert "auto:ha_vision" in pools
+
+
+@pytest.mark.asyncio
+async def test_freellmapi_preview_warns_on_401_even_with_bearer_token(client, monkeypatch) -> None:
+    async def fake_get(self, url, headers=None):
+        u = str(url)
+        if u.endswith("/v1/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "auto:ha_vision", "name": "HA Vision"}]},
+                request=httpx.Request("GET", url),
+            )
+        if "/api/keys" in u:
+            return httpx.Response(401, json={"error": "Unauthorized"}, request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    res = client.post(
+        "/api/migrate/freellmapi/preview",
+        json={
+            "base_url": "http://192.168.1.253:3001",
+            "bearer_token": "sk-proxy-only",
+            "import_profiles": True,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert any("401" in w and "Admin Email" in w for w in body["warnings"])
+    assert any(p["slug"] == "auto:ha_vision" for p in body["detected_profiles"])

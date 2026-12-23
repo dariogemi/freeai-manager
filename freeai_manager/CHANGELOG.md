@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.3
+- **Fixed silent `401` on FreeLLMAPI Live Migrator:** When only a Proxy API Key is passed in `Bearer Token`, `/v1/models` succeeds while `/api/keys` returns `401 Unauthorized` (requiring Admin Email + Password). Previously the migrator hid the warning when a Bearer token was present, leaving the UI silent. Now it separates proxy vs. admin session auth (supporting cookie-based logins cleanly), always surfaces clear `401` guidance, avoids noisy `/api/models` warnings when `/v1/models` succeeds, and always displays connection feedback in the UI.
+
 ## 0.4.2
 - **1-Click FreeLLMAPI Model & Profile Sync (`POST /api/migrate/freellmapi/sync-models`):** Pull all chat/vision/tool models and virtual `auto:*` profiles directly from a running FreeLLMAPI instance (auto-discovering `http://local-freellmapi-gateway:3001` or any saved/custom URL) with a single click from **Pools & Models** or **Import / Export → FreeLLMAPI Live (1-Click)**. Merges metadata (context window, vision, tools, JSON, free tier), maps custom platforms (e.g. `agnes`) to `custom`, blocks `china_gated` providers, and keeps paid OpenRouter models disabled by default to prevent `402` errors.
 

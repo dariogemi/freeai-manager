@@ -187,15 +187,16 @@ class FreeLLMAPIMigrator:
         hide_china_gated: bool | None = None,
     ) -> dict[str, Any]:
         root = _normalize_base_url(base_url)
-        headers: dict[str, str] = {"Accept": "application/json"}
+        proxy_headers: dict[str, str] = {"Accept": "application/json"}
         if bearer_token.strip():
-            headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+            proxy_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+        admin_headers: dict[str, str] = dict(proxy_headers)
 
         warnings: list[str] = []
         provider_urls: dict[str, str] = {}
         server_keys: list[dict[str, Any]] = []
         detected_profiles: list[dict[str, Any]] = []
-        auth_ok = bool(bearer_token.strip())
+        keys_unauthorized = False
 
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             if email.strip() and password:
@@ -208,8 +209,10 @@ class FreeLLMAPIMigrator:
                         data = resp.json() if resp.content else {}
                         tok = str(data.get("token") or data.get("accessToken") or data.get("access_token") or "").strip()
                         if tok:
-                            headers["Authorization"] = f"Bearer {tok}"
-                        auth_ok = True
+                            admin_headers["Authorization"] = f"Bearer {tok}"
+                        else:
+                            # Cookie-based session: drop proxy Bearer header so FreeLLMAPI uses session cookie cleanly
+                            admin_headers.pop("Authorization", None)
                     else:
                         warnings.append(f"Login returned HTTP {resp.status_code}; continuing without session token")
                 except Exception as exc:
@@ -218,7 +221,7 @@ class FreeLLMAPIMigrator:
             # 1. Fetch provider baseUrl map so non-standard platforms (agnes, anyapi, etc.) resolve cleanly
             for ep in ("/api/keys/providers", "/api/providers"):
                 try:
-                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    resp = await client.get(f"{root}{ep}", headers=admin_headers)
                     if resp.status_code == 200:
                         found = _extract_provider_urls(resp.json())
                         provider_urls.update(found)
@@ -230,24 +233,36 @@ class FreeLLMAPIMigrator:
             # 2. Fetch keys (try raw export endpoints first, then standard listing)
             for ep in ("/api/keys/export", "/api/export", "/api/keys?includeRaw=true", "/api/keys"):
                 try:
-                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    resp = await client.get(f"{root}{ep}", headers=admin_headers)
                     if resp.status_code == 200:
                         extracted = _extract_keys_list(resp.json())
                         if extracted:
                             server_keys = extracted
                             break
                     elif resp.status_code in (401, 403):
-                        if not auth_ok:
-                            warnings.append(f"{ep} requires FreeLLMAPI login or Bearer token (HTTP {resp.status_code})")
+                        keys_unauthorized = True
                 except Exception:
                     continue
+
+            if not server_keys and keys_unauthorized:
+                if bearer_token.strip() and not (email.strip() and password):
+                    warnings.append(
+                        "FreeLLMAPI returned HTTP 401 on /api/keys. Your Proxy API Key works for /v1/models "
+                        "(use '1-Click FreeLLMAPI Models'), but reading keys requires your FreeLLMAPI Admin Email + Password "
+                        "(or pasting the Export JSON below)."
+                    )
+                else:
+                    warnings.append(
+                        "FreeLLMAPI returned HTTP 401/403 on /api/keys. Check your Admin Email + Password, "
+                        "or paste your FreeLLMAPI Export JSON below."
+                    )
 
             # 3. Detect auto:* virtual profiles from /v1/models and /api/client-profiles
             if import_profiles:
                 existing_slugs = {r["slug"] for r in self.db.fetch_all("SELECT slug FROM pools")}
                 seen_profiles: set[str] = set()
                 try:
-                    resp = await client.get(f"{root}/v1/models", headers=headers)
+                    resp = await client.get(f"{root}/v1/models", headers=proxy_headers)
                     if resp.status_code == 200:
                         for m in (resp.json().get("data") or []):
                             if not isinstance(m, dict):
@@ -412,17 +427,19 @@ class FreeLLMAPIMigrator:
                 if cand and cand not in candidates:
                     candidates.append(cand)
 
-        headers: dict[str, str] = {"Accept": "application/json"}
+        proxy_headers: dict[str, str] = {"Accept": "application/json"}
         if bearer_token.strip():
-            headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+            proxy_headers["Authorization"] = f"Bearer {bearer_token.strip()}"
+        admin_headers: dict[str, str] = dict(proxy_headers)
 
         warnings: list[str] = []
+        auth_warnings: list[str] = []
         root = ""
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             for cand in candidates:
                 for probe_ep in ("/v1/models", "/api/models", "/health"):
                     try:
-                        resp = await client.get(f"{cand}{probe_ep}", headers=headers)
+                        resp = await client.get(f"{cand}{probe_ep}", headers=proxy_headers)
                         if resp.status_code < 500:
                             root = cand
                             break
@@ -453,7 +470,9 @@ class FreeLLMAPIMigrator:
                             or ""
                         ).strip()
                         if tok:
-                            headers["Authorization"] = f"Bearer {tok}"
+                            admin_headers["Authorization"] = f"Bearer {tok}"
+                        else:
+                            admin_headers.pop("Authorization", None)
                     else:
                         warnings.append(f"Login returned HTTP {resp.status_code}; continuing without session token")
                 except Exception as exc:
@@ -462,7 +481,7 @@ class FreeLLMAPIMigrator:
             provider_urls: dict[str, str] = {}
             for ep in ("/api/keys/providers", "/api/providers"):
                 try:
-                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    resp = await client.get(f"{root}{ep}", headers=admin_headers)
                     if resp.status_code == 200:
                         found = _extract_provider_urls(resp.json())
                         provider_urls.update(found)
@@ -478,10 +497,11 @@ class FreeLLMAPIMigrator:
 
             for ep in ("/api/models", "/api/catalog", "/v1/models"):
                 try:
-                    resp = await client.get(f"{root}{ep}", headers=headers)
+                    ep_headers = proxy_headers if ep == "/v1/models" else admin_headers
+                    resp = await client.get(f"{root}{ep}", headers=ep_headers)
                     if resp.status_code != 200:
                         if resp.status_code in (401, 403):
-                            warnings.append(f"{ep} returned HTTP {resp.status_code} (login or Bearer token may be needed)")
+                            auth_warnings.append(f"{ep} returned HTTP {resp.status_code} (login or Bearer token may be needed)")
                         continue
                     payload = resp.json()
                     extracted = _extract_models_list(payload)
@@ -503,6 +523,9 @@ class FreeLLMAPIMigrator:
                                 )
                 except Exception as exc:
                     warnings.append(f"Failed fetching {ep}: {exc}")
+
+        if not raw_items and auth_warnings:
+            warnings.extend(auth_warnings)
 
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         skipped_china_gated = 0
