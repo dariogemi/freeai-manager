@@ -1,5 +1,5 @@
-# Stage 1: Build static React Ingress UI
-FROM node:22-alpine AS frontend-builder
+# Stage 1: Build static React Ingress UI (run natively on host arch; dist/ is arch-independent)
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 WORKDIR /ui
 COPY freeai_manager/frontend/package.json ./
 RUN npm install --no-audit --no-fund

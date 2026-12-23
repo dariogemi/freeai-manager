@@ -14,6 +14,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -49,6 +50,8 @@ jobs:
           file: freeai_manager/Dockerfile
           platforms: ${{ matrix.platform }}
           push: true
+          cache-from: type=gha,scope=freeai-manager-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=freeai-manager-${{ matrix.arch }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/freeai-manager-${{ matrix.arch }}:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/freeai-manager-${{ matrix.arch }}:${{ steps.meta.outputs.version }}
