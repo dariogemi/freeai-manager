@@ -168,9 +168,9 @@ async def test_direct_freellmapi_migrator_resolves_urls_and_profiles(client, mon
     assert data["summary"]["new"] == 1
     assert data["summary"]["china_gated"] == 1
     assert any(p["slug"] == "auto:ha_vision" for p in data["detected_profiles"])
-    # Custom unknown platform 'agnes' automatically mapped to custom with resolved baseUrl
+    # Native first-class 'agnes' provider keeps its resolved baseUrl and provider_id
     new_item = next(i for i in data["items"] if i["status"] == "new")
-    assert new_item["provider_id"] == "custom"
+    assert new_item["provider_id"] == "agnes"
     assert new_item["base_url"] == "https://api.agnes.example/v1"
 
     commit = client.post(
@@ -260,15 +260,15 @@ async def test_sync_freellmapi_models_one_click(client, monkeypatch) -> None:
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
-    assert body["imported"] >= 3
+    assert body["total_models"] >= 3
     assert body["created_pools"] == 1
     assert body["skipped_china_gated"] == 1
-    assert "custom" in body["providers_matched"]
+    assert "agnes" in body["providers_matched"]
 
     models = client.get("/api/models").json()
     by_key = {(m["provider_id"], m["model_id"]): m for m in models}
-    assert ("custom", "agnes-2.5-flash") in by_key
-    assert by_key[("custom", "agnes-2.5-flash")]["supports_vision"] is True
+    assert ("agnes", "agnes-2.5-flash") in by_key
+    assert by_key[("agnes", "agnes-2.5-flash")]["supports_vision"] is True
     assert ("openrouter", "openai/gpt-4o-paid-test") in by_key
     assert by_key[("openrouter", "openai/gpt-4o-paid-test")]["enabled"] is False
     assert ("openrouter", "google/gemma-3-27b-it:free") in by_key
@@ -308,3 +308,58 @@ async def test_freellmapi_preview_warns_on_401_even_with_bearer_token(client, mo
     body = res.json()
     assert any("401" in w and "Admin Email" in w for w in body["warnings"])
     assert any(p["slug"] == "auto:ha_vision" for p in body["detected_profiles"])
+
+
+@pytest.mark.asyncio
+async def test_freellmapi_preview_uses_reauth_password_header_for_export(client, monkeypatch) -> None:
+    seen_reauth = []
+
+    async def fake_post(self, url, json=None, headers=None):
+        if str(url).endswith("/api/auth/login"):
+            return httpx.Response(200, json={"token": "adm_jwt_123"}, request=httpx.Request("POST", url))
+        return httpx.Response(404, request=httpx.Request("POST", url))
+
+    async def fake_get(self, url, headers=None):
+        u = str(url)
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        if "/api/keys/export" in u:
+            seen_reauth.append((u, hdrs.get("x-reauth-password")))
+            if hdrs.get("x-reauth-password") == "SuperSecret!":
+                return httpx.Response(
+                    200,
+                    json={
+                        "keys": [
+                            {"platform": "agnes", "key": "sk-agnes-real-12345678", "label": "a0"},
+                            {"platform": "airforce", "key": "sk-air-real-87654321"},
+                            {"platform": "tavily", "key": "tvly-skip-11111111"},
+                        ]
+                    },
+                    request=httpx.Request("GET", url),
+                )
+            return httpx.Response(403, request=httpx.Request("GET", url))
+        if u.endswith("/api/keys/providers"):
+            return httpx.Response(200, json={"providers": []}, request=httpx.Request("GET", url))
+        if u.endswith("/v1/models"):
+            return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", url))
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    res = client.post(
+        "/api/migrate/freellmapi/preview",
+        json={
+            "base_url": "http://192.168.1.253:3001",
+            "email": "admin@example.com",
+            "password": "SuperSecret!",
+            "only_healthy": True,
+        },
+    )
+    assert res.status_code == 200
+    assert seen_reauth
+    assert any("format=json&healthy=true" in u and pw == "SuperSecret!" for u, pw in seen_reauth)
+    data = res.json()
+    assert data["summary"]["new"] == 2
+    assert data["summary"]["unknown_provider"] == 0
+    providers = {i["provider_id"] for i in data["items"]}
+    assert providers == {"agnes", "custom"}

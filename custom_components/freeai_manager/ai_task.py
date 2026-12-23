@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from voluptuous_openapi import convert
 
 from .api import FreeAIManagerError
 from .const import DOMAIN
@@ -87,22 +88,33 @@ class FreeAIManagerAITaskEntity(
 
         messages: list[dict[str, Any]] = []
         if task.structure:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        "Respond strictly with valid JSON matching the requested schema. "
-                        "Do not include markdown code fences or commentary."
-                    ),
-                }
-            )
+            schema: dict[str, Any] = {}
+            try:
+                converted = convert(task.structure)
+                if isinstance(converted, dict):
+                    schema = converted
+            except Exception as err:
+                _LOGGER.debug("Could not serialize AI Task structure schema: %s", err)
+            if schema:
+                schema_json = json.dumps(schema, ensure_ascii=False)
+                sys_content = (
+                    "Respond strictly with a single valid JSON object conforming to this JSON Schema "
+                    "(exact property names and types, no markdown code fences or commentary):\n"
+                    f"{schema_json}"
+                )
+            else:
+                sys_content = (
+                    "Respond strictly with valid JSON matching the requested schema. "
+                    "Do not include markdown code fences or commentary."
+                )
+            messages.append({"role": "system", "content": sys_content})
         messages.append({"role": "user", "content": user_content})
 
         payload: dict[str, Any] = {
             "model": model_target,
             "messages": messages,
             "temperature": 0.1 if task.structure else 0.3,
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "stream": False,
         }
         if task.structure:
@@ -111,7 +123,15 @@ class FreeAIManagerAITaskEntity(
         try:
             response = await self.coordinator.client.async_chat_completions(payload)
         except FreeAIManagerError as err:
-            raise HomeAssistantError(f"FreeAI Manager AI Task failed: {err}") from err
+            if "response_format" in payload:
+                _LOGGER.debug("Retrying AI Task without response_format after error: %s", err)
+                fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                try:
+                    response = await self.coordinator.client.async_chat_completions(fallback_payload)
+                except FreeAIManagerError as err2:
+                    raise HomeAssistantError(f"FreeAI Manager AI Task failed: {err2}") from err2
+            else:
+                raise HomeAssistantError(f"FreeAI Manager AI Task failed: {err}") from err
 
         choice = (response.get("choices") or [{}])[0]
         raw_text = str((choice.get("message") or {}).get("content") or "").strip()

@@ -234,13 +234,23 @@ class ImporterService:
         source = str(entry.get("source") or "").strip()
 
         resolved_provider: str | None = None
+        non_chat = bool(raw_provider and self.catalog.is_non_chat_platform(raw_provider))
         if raw_provider:
             resolved_provider = self.catalog.resolve_provider_id(raw_provider)
         if resolved_provider is None and env_name:
             resolved_provider = self.catalog.detect_provider_from_env_name(env_name)
-        if resolved_provider is None and raw_key:
+        if resolved_provider is None and not base_url and raw_provider and not non_chat:
+            compat_url = self.catalog.resolve_compat_base_url(raw_provider)
+            if compat_url and not self.catalog.is_china_gated(raw_provider, compat_url):
+                resolved_provider = "custom"
+                base_url = compat_url
+                if not label:
+                    label = raw_provider
+                elif raw_provider.lower() not in label.lower():
+                    label = f"{raw_provider}-{label}"
+        if resolved_provider is None and raw_key and not non_chat:
             resolved_provider = self.catalog.detect_provider_from_key_prefix(raw_key)
-        if resolved_provider is None and base_url and not self.catalog.is_china_gated(raw_provider, base_url):
+        if resolved_provider is None and base_url and not non_chat and not self.catalog.is_china_gated(raw_provider, base_url):
             resolved_provider = "custom"
 
         china_flagged = self.catalog.is_china_gated(raw_provider or (resolved_provider or ""), base_url)
@@ -255,6 +265,9 @@ class ImporterService:
         elif china_flagged and hide_china_gated:
             status = "china_gated"
             reason = "Blocked by anti-China filter (WeChat/+86/CN-gated)"
+        elif non_chat:
+            status = "invalid"
+            reason = f"Non-chat platform '{raw_provider}' (search/TTS/non-OpenAI) — skipped for LLM chat routing"
         elif not resolved_provider:
             status = "unknown_provider"
             reason = "Could not detect provider — choose one before importing"

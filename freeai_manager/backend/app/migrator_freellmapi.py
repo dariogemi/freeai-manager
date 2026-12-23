@@ -230,10 +230,22 @@ class FreeLLMAPIMigrator:
                 except Exception:
                     continue
 
-            # 2. Fetch keys (try raw export endpoints first, then standard listing)
-            for ep in ("/api/keys/export", "/api/export", "/api/keys?includeRaw=true", "/api/keys"):
+            # 2. Fetch keys (try raw export endpoints with x-reauth-password first, then standard listing)
+            export_headers = dict(admin_headers)
+            if password:
+                export_headers["x-reauth-password"] = password
+            healthy_flag = "true" if only_healthy else "false"
+            key_endpoints: list[tuple[str, dict[str, str]]] = [
+                (f"/api/keys/export?format=json&healthy={healthy_flag}", export_headers),
+                ("/api/keys/export?format=json", export_headers),
+                ("/api/keys/export", export_headers),
+                ("/api/export", admin_headers),
+                ("/api/keys?includeRaw=true", admin_headers),
+                ("/api/keys", admin_headers),
+            ]
+            for ep, ep_headers in key_endpoints:
                 try:
-                    resp = await client.get(f"{root}{ep}", headers=admin_headers)
+                    resp = await client.get(f"{root}{ep}", headers=ep_headers)
                     if resp.status_code == 200:
                         extracted = _extract_keys_list(resp.json())
                         if extracted:
@@ -325,7 +337,16 @@ class FreeLLMAPIMigrator:
                 skipped_unhealthy += 1
                 continue
 
-            resolved_base = base or server_url_by_platform.get(plat_low) or provider_urls.get(plat_low) or ""
+            if self.catalog.is_non_chat_platform(plat_low):
+                continue
+
+            resolved_base = (
+                base
+                or server_url_by_platform.get(plat_low)
+                or provider_urls.get(plat_low)
+                or self.catalog.resolve_compat_base_url(plat_low)
+                or ""
+            )
             # If platform is unknown in our catalog but we resolved its real URL from FreeLLMAPI, migrate it cleanly as custom
             mapped_platform = plat
             if not self.catalog.resolve_provider_id(plat) and resolved_base:

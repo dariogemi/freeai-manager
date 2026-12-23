@@ -265,7 +265,7 @@ DEFAULT_ASSISTANT = {
         "and use the provided Home Assistant tools when asked to check or control devices."
     ),
     "temperature": 0.3,
-    "max_tokens": 512,
+    "max_tokens": 1536,
     "expose_ha_tools": 1,
 }
 

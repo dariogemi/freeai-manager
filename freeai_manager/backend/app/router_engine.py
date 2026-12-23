@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 _PROVIDER_PRIORITY: dict[str, int] = {
     "google_ai_studio": 0,
     "groq": 1,
+    "agnes": 2,
     "cerebras": 2,
     "mistral": 3,
     "nvidia_nim": 4,

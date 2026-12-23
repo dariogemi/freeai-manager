@@ -303,9 +303,26 @@ export function ImportExportView({ lang }: { lang: Lang }) {
               </div>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-slate-400">
-                Optional FreeLLMAPI Export JSON (if your FreeLLMAPI masks raw keys on /api/keys, paste it here to pair live health + resolved base URLs)
-              </label>
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs text-slate-400">
+                  Optional FreeLLMAPI Export JSON (only needed if re-auth export is unavailable)
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700">
+                  <FileUp className="h-3.5 w-3.5 text-indigo-400" />
+                  Load .json file
+                  <input
+                    type="file"
+                    accept=".json"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      setLivePairedJson(await f.text());
+                      setStatusMsg(`Loaded ${f.name} for pairing.`);
+                    }}
+                  />
+                </label>
+              </div>
               <textarea
                 value={livePairedJson}
                 onChange={(e) => setLivePairedJson(e.target.value)}
@@ -515,18 +532,33 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                     </td>
                     <td className="px-2 py-2">
                       {item.status === 'unknown_provider' ? (
-                        <select
-                          value={overrides[item.id] || ''}
-                          onChange={(e) => setOverrides({ ...overrides, [item.id]: e.target.value })}
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
-                        >
-                          <option value="">Select...</option>
-                          {providers.map((p) => (
-                            <option key={p.id} value={p.id}>{p.name}</option>
-                          ))}
-                        </select>
+                        <div className="space-y-1">
+                          {item.raw_provider && (
+                            <span className="inline-block rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              {item.raw_provider}
+                            </span>
+                          )}
+                          <select
+                            value={overrides[item.id] || ''}
+                            onChange={(e) => setOverrides({ ...overrides, [item.id]: e.target.value })}
+                            className="block rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                          >
+                            <option value="">Select...</option>
+                            {providers.map((p) => (
+                              <option key={p.id} value={p.id}>{p.name}</option>
+                            ))}
+                          </select>
+                        </div>
                       ) : (
-                        <span className="text-slate-200">{item.provider_id || item.raw_provider || '-'}</span>
+                        <div>
+                          <span className="text-slate-200">{item.provider_id || item.raw_provider || '-'}</span>
+                          {item.provider_id === 'custom' && item.base_url && (
+                            <div className="truncate font-mono text-[10px] text-slate-500">{item.base_url}</div>
+                          )}
+                          {item.status === 'invalid' && item.reason && (
+                            <div className="text-[10px] text-rose-300/80">{item.reason}</div>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="px-2 py-2 font-mono text-slate-400">{item.key_masked}</td>

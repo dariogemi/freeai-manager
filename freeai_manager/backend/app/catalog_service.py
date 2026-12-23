@@ -155,6 +155,28 @@ class CatalogService:
             return self._alias_map[hyphen_key]
         return None
 
+    def resolve_compat_base_url(self, raw_provider: str) -> str:
+        """Resolve an OpenAI-compatible base URL for known global FreeLLMAPI platforms."""
+        if not raw_provider:
+            return ""
+        compat = self._catalog.get("freellmapi_compat_urls") or {}
+        if not isinstance(compat, dict):
+            return ""
+        low = raw_provider.strip().lower()
+        for cand in (low, low.replace("-", "_"), low.replace("_", "-"), low.replace(" ", "")):
+            url = compat.get(cand)
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return url.rstrip("/")
+        return ""
+
+    def is_non_chat_platform(self, raw_provider: str) -> bool:
+        """Return True for search/TTS/STT/non-OpenAI-chat platforms that shouldn't enter LLM routing."""
+        if not raw_provider:
+            return False
+        non_chat = {str(x).strip().lower() for x in (self._catalog.get("non_chat_platforms") or [])}
+        low = raw_provider.strip().lower()
+        return low in non_chat or low.replace("-", "_") in non_chat
+
     def detect_provider_from_env_name(self, env_name: str) -> str | None:
         upper = env_name.strip().upper()
         if upper in self._env_map:

@@ -120,3 +120,47 @@ def test_import_share_folder_scan_and_delete(client, tmp_settings) -> None:
     assert commit["deleted_files"] == 2
     assert not f1.exists()
     assert not f2.exists()
+
+
+def test_import_freellmapi_compat_urls_agnes_nonchat_and_china(client) -> None:
+    payload = {
+        "keys": [
+            {"platform": "agnes", "key": "sk-agnes-test-11111111", "label": "a0"},
+            {"platform": "airforce", "key": "sk-air-test-22222222"},
+            {"platform": "pollinations", "key": "sk_poll-test-33333333"},
+            {"platform": "requesty", "key": "rqsty-test-44444444"},
+            {"platform": "navy", "key": "sk-navy-test-55555555"},
+            {"platform": "novai", "key": "nvai-test-66666666"},
+            {"platform": "lucidity", "key": "cmp-lucid-test-77777777"},
+            {"platform": "orcarouter", "key": "sk-orca-test-88888888"},
+            {"platform": "tavily", "key": "tvly-search-99999999"},
+            {"platform": "firecrawl", "key": "fc-crawl-00000000"},
+            {"platform": "radeon", "key": "sk-rad-cn-12345678"},
+        ]
+    }
+    prev = client.post(
+        "/api/import/preview",
+        json={"content": json.dumps(payload), "filename": "freellmapi-keys.json"},
+    )
+    assert prev.status_code == 200
+    data = prev.json()
+    assert data["summary"]["unknown_provider"] == 0
+    assert data["summary"]["new"] == 8
+    assert data["summary"]["china_gated"] == 1
+    assert data["summary"]["invalid"] == 2
+
+    by_raw = {i["raw_provider"]: i for i in data["items"]}
+    assert by_raw["agnes"]["provider_id"] == "agnes"
+    assert by_raw["agnes"]["status"] == "new"
+    assert by_raw["airforce"]["provider_id"] == "custom"
+    assert by_raw["airforce"]["base_url"] == "https://api.airforce/v1"
+    assert by_raw["pollinations"]["base_url"] == "https://gen.pollinations.ai/v1"
+    assert by_raw["requesty"]["base_url"] == "https://router.requesty.ai/v1"
+    assert by_raw["navy"]["base_url"] == "https://api.navy/v1"
+    assert by_raw["novai"]["base_url"] == "https://aiapi-pro.com/v1"
+    assert by_raw["lucidity"]["base_url"] == "https://composite.lucidity.sh/v1"
+    assert by_raw["orcarouter"]["base_url"] == "https://api.orcarouter.ai/v1"
+    assert by_raw["tavily"]["status"] == "invalid"
+    assert "Non-chat platform" in by_raw["tavily"]["reason"]
+    assert by_raw["firecrawl"]["status"] == "invalid"
+    assert by_raw["radeon"]["status"] == "china_gated"

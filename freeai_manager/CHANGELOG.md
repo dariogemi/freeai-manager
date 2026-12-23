@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+- **Auto-Resolve 55+ FreeLLMAPI Platforms & Native `agnes` Provider:** Upgraded `catalog/providers.json` to `1.1.0` with **Agnes AI** (`agnes-2.5-flash` vision) as a first-class global free provider, automatic OpenAI-compatible base URL mapping (`freellmapi_compat_urls`) for 58 global FreeLLMAPI platforms (`airforce`, `pollinations`, `requesty`, `navy`, `novai`, `lucidity`, `orcarouter`, etc.), clean skipping of non-chat search/TTS/media platforms (`tavily`, `firecrawl`, `speechify`, etc.), and expanded China-gated blocklist (`radeon`, `longcat`, `zhipu`).
+- **True 1-Click Unmasked FreeLLMAPI Export (`x-reauth-password`):** Live migrator now sends FreeLLMAPI's official `x-reauth-password` header to `GET /api/keys/export?format=json&healthy=...` when Admin Email + Password are provided, importing unmasked keys directly without manually pasting JSON.
+- **Import UI Improvements:** Added a `.json` file loader in the **FreeLLMAPI Live (1-Click)** tab, raw platform badges on unknown rows, resolved `base_url` previews for `custom` rows, and skip reasons on non-chat rows.
+- **Home Assistant Quality Parity:** `ai_task.py` now serializes `task.structure` into the JSON Schema via `voluptuous_openapi.convert()` and retries once without `response_format` when an upstream rejects `json_object`; default `max_tokens` raised to `1536` (Assistants) and `2048` (AI Task).
+
 ## 0.4.3
 - **Fixed silent `401` on FreeLLMAPI Live Migrator:** When only a Proxy API Key is passed in `Bearer Token`, `/v1/models` succeeds while `/api/keys` returns `401 Unauthorized` (requiring Admin Email + Password). Previously the migrator hid the warning when a Bearer token was present, leaving the UI silent. Now it separates proxy vs. admin session auth (supporting cookie-based logins cleanly), always surfaces clear `401` guidance, avoids noisy `/api/models` warnings when `/v1/models` succeeds, and always displays connection feedback in the UI.
 
