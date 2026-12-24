@@ -166,9 +166,9 @@ async def test_provider_diversification_and_404_skip(client, monkeypatch) -> Non
             """,
             (f"org/extra-model-{i}", f"Extra {i}"),
         )
-    # Force huggingface to appear first via lowest latency
+    # Force huggingface to appear first via lowest latency (well ahead of groq's latency bucket)
     db.execute("UPDATE api_keys SET status = 'healthy', latency_ema_ms = 10.0 WHERE provider_id = 'huggingface'")
-    db.execute("UPDATE api_keys SET status = 'healthy', latency_ema_ms = 100.0 WHERE provider_id = 'groq'")
+    db.execute("UPDATE api_keys SET status = 'healthy', latency_ema_ms = 2500.0 WHERE provider_id = 'groq'")
 
     visited: list[str] = []
 

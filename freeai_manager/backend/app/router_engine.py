@@ -26,20 +26,20 @@ from .web_search import WebSearchService, format_grounding_block, should_trigger
 
 logger = logging.getLogger(__name__)
 
-# Reliability tie-breaker for untested/equal free providers (keeps HuggingFace lower due to tight monthly credits)
+# Reliability tie-breaker for untested/equal free providers (keeps tight-quota/trial providers lower)
 _PROVIDER_PRIORITY: dict[str, int] = {
+    "agnes": 0,
     "google_ai_studio": 0,
     "groq": 1,
-    "agnes": 2,
     "cerebras": 2,
-    "mistral": 3,
+    "mistral": 4,
     "nvidia_nim": 4,
     "openrouter": 5,
     "github_models": 6,
     "sambanova": 7,
-    "cohere": 8,
     "cloudflare_ai": 9,
     "chutes": 10,
+    "cohere": 12,
     "huggingface": 15,
     "ollama": 16,
     "litellm": 17,
@@ -89,15 +89,22 @@ def compute_feasibility_score(
     latency = model_lat if model_lat > 0 else key_lat
 
     score = 0.0
-    # 1. Verification / health status (max 30)
+    # 1. Verification / health status (small bonus for verified so untested flagship providers aren't locked out)
     if health == "verified":
-        score += 30.0
+        score += 22.0
     elif health == "unknown":
-        score += 15.0
+        score += 18.0
     elif health == "degraded":
         score -= 15.0
     elif health == "quarantined":
         return 0.0
+
+    # Context-capacity tie-breaker (favors large-context flagship models over tiny models)
+    ctx = int(model_row.get("context_window") or 0)
+    if ctx >= 256000:
+        score += 4.0
+    elif ctx >= 128000:
+        score += 2.0
 
     # 2. Real observed success rate (max 25)
     total = ok_count + err_count
@@ -841,7 +848,8 @@ class RouterEngine:
             return {"healthy": 0, "pending": 1, "cooldown": 2}.get(s, 3)
 
         def health_rank(h: str) -> int:
-            return {"verified": 0, "unknown": 1, "degraded": 2, "quarantined": 3}.get(h, 2)
+            # Never let a single early 'verified' probe on a lower-tier provider permanently lock out untested top providers
+            return {"verified": 0, "unknown": 0, "degraded": 1, "quarantined": 2}.get(h, 1)
 
         def prov_rank(pid: str) -> int:
             return _PROVIDER_PRIORITY.get(pid, 18)
@@ -869,8 +877,9 @@ class RouterEngine:
                     health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
-                    eff_lat(c),
+                    int(eff_lat(c) // 2000),
                     prov_rank(c.provider_id),
+                    eff_lat(c),
                     c.error_count,
                 )
             )
@@ -899,7 +908,7 @@ class RouterEngine:
                 )
             )
         else:
-            # balanced — uses contextual bandit UCB score when available
+            # balanced — uses contextual bandit UCB score when available, respecting provider tier
             candidates.sort(
                 key=lambda c: (
                     p_rank(c),
@@ -907,8 +916,8 @@ class RouterEngine:
                     free_rank(c.is_free),
                     status_rank(c.status),
                     -round(c.bandit_score, 2),
-                    -c.feasibility_score,
                     prov_rank(c.provider_id),
+                    -c.feasibility_score,
                     eff_lat(c),
                 )
             )
@@ -947,6 +956,10 @@ class RouterEngine:
                 mode = str((pool_row or {}).get("web_search_mode") or "off")
             else:
                 mode = "off"
+
+        # When Home Assistant Assist attaches live home-control tools, do not hijack 'auto' queries with web search
+        if mode == "auto" and req_body.get("tools"):
+            return req_body, []
 
         user_text = extract_latest_user_text(req_body.get("messages") or [])
         if not should_trigger_web_search(user_text, mode):
@@ -989,10 +1002,11 @@ class RouterEngine:
                 needs_vision = True
             if cls.needs_json:
                 needs_json = True
-            if cls.prefers_fast:
-                strategy_override = "fastest"
-            elif cls.prefers_smart:
+            prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            if cls.prefers_smart or (needs_tools and prompt_chars >= 12000):
                 strategy_override = "smartest"
+            elif cls.prefers_fast:
+                strategy_override = "fastest"
 
         # Optional web search grounding (without mutating caller history or leaking non-standard keys upstream)
         ws_override = str(body.get("web_search") or "") if isinstance(body.get("web_search"), str) else ("always" if body.get("web_search") is True else ("off" if body.get("web_search") is False else ""))

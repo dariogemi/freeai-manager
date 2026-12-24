@@ -258,7 +258,7 @@ DEFAULT_ASSISTANT = {
     "slug": "home_assistant",
     "name": "Home Assistant",
     "description": "Default smart-home voice and chat assistant synced to Home Assistant Assist.",
-    "model_target": "auto:assist_fast",
+    "model_target": "auto",
     "system_prompt": (
         "You are a concise, helpful smart-home assistant running inside Home Assistant. "
         "Answer in the user's language, keep spoken responses brief and natural, "
@@ -459,9 +459,18 @@ class Database:
             conn.execute(
                 "UPDATE pools SET smart_prompt_routing = 1 WHERE slug = 'auto' AND smart_prompt_routing = 0"
             )
-            # Upgrade legacy default home_assistant max_tokens (512 -> 1536) so long briefings are never truncated
+            # Upgrade legacy default home_assistant max_tokens (512 -> 1536) and pool (auto:assist_fast -> auto)
             conn.execute(
                 "UPDATE assistants SET max_tokens = 1536, updated_at = ? WHERE slug = 'home_assistant' AND max_tokens = 512",
+                (now,),
+            )
+            conn.execute(
+                "UPDATE assistants SET model_target = 'auto', updated_at = ? WHERE slug = 'home_assistant' AND model_target = 'auto:assist_fast'",
+                (now,),
+            )
+            # Promote legacy custom Agnes AI keys to the native 'agnes' provider
+            conn.execute(
+                "UPDATE api_keys SET provider_id = 'agnes', updated_at = ? WHERE provider_id = 'custom' AND lower(base_url) LIKE '%agnes-ai.com%'",
                 (now,),
             )
 
