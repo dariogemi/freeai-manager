@@ -20,7 +20,7 @@ from .health import HealthChecker
 from .importer import ImporterService
 from .migrator_freellmapi import FreeLLMAPIMigrator
 from .router_engine import RouterEngine, RoutingError, compute_feasibility_score
-from .vision_service import VisionAlertsService
+from .vision_service import VisionAlertsService, resize_snapshot_jpeg
 from .web_search import WebSearchService
 from .whatsapp_service import WhatsAppBridgeService
 from .schemas import (
@@ -865,16 +865,36 @@ async def delete_assistant(request: Request, assistant_id: int) -> dict[str, Any
     return {"deleted": True, "id": assistant_id}
 
 
+def _normalize_playground_image_url(image_data_url: str, max_width: int = 1280) -> str:
+    """Downscale oversized base64 images so upstream free vision APIs accept them cleanly."""
+    url = (image_data_url or "").strip()
+    if not url.startswith("data:image/") or ";base64," not in url:
+        return url
+    # Only re-encode large payloads (> ~350 KB decoded) to preserve small valid inputs as-is
+    if len(url) <= 480_000:
+        return url
+    try:
+        _, b64_part = url.split(";base64,", 1)
+        raw_bytes = base64.b64decode(b64_part)
+        jpeg_bytes = resize_snapshot_jpeg(raw_bytes, max_width=max_width, quality=82)
+        return f"data:image/jpeg;base64,{base64.b64encode(jpeg_bytes).decode('ascii')}"
+    except Exception:
+        return url
+
+
 @router.post("/api/playground/chat")
 async def playground_chat(request: Request, body: PlaygroundChatRequest) -> dict[str, Any]:
     engine: RouterEngine = request.app.state.router_engine
+    db: Database = request.app.state.db
     messages: list[dict[str, Any]] = [m.model_dump() for m in body.messages]
     if body.image_data_url and messages:
+        max_w = int(db.get_setting("snapshot_max_width", 1024) or 1024)
+        normalized_img = _normalize_playground_image_url(body.image_data_url, max_width=max(1024, max_w))
         last = messages[-1]
         if last.get("role") == "user" and isinstance(last.get("content"), str):
             last["content"] = [
                 {"type": "text", "text": last["content"]},
-                {"type": "image_url", "image_url": {"url": body.image_data_url}},
+                {"type": "image_url", "image_url": {"url": normalized_img}},
             ]
     req: dict[str, Any] = {
         "model": body.model,

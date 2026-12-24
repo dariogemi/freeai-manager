@@ -73,9 +73,11 @@ async def test_playground_web_grounding_and_category_meta(client, monkeypatch) -
     monkeypatch.setattr(client.app.state.web_search, "search", fake_search)
 
     captured_messages = []
+    captured_payloads = []
 
     async def fake_post(self, url, headers=None, json=None):
-        captured_messages.extend(json.get("messages", []))
+        captured_payloads.append(dict(json or {}))
+        captured_messages.extend((json or {}).get("messages", []))
         return httpx.Response(
             200,
             json={"choices": [{"message": {"role": "assistant", "content": "According to [1]..."}}], "usage": {"prompt_tokens": 20, "completion_tokens": 8}},
@@ -98,12 +100,62 @@ async def test_playground_web_grounding_and_category_meta(client, monkeypatch) -
     assert meta["category"] == "voice_fast"
     assert len(meta["web_sources"]) == 1
     assert any("Live web search results" in str(m.get("content", "")) for m in captured_messages)
+    # Non-standard internal 'web_search' field must never leak into upstream OpenAI payloads
+    assert captured_payloads and all("web_search" not in p for p in captured_payloads)
 
     # Encrypted web search API key stored cleanly without leaking plaintext
     upd = client.patch("/api/settings", json={"web_search_engine": "brave", "web_search_api_key": "BSA_secret_key"})
     assert upd.status_code == 200
     assert upd.json()["web_search_api_key_set"] is True
     assert "BSA_secret_key" not in json.dumps(upd.json())
+
+
+@pytest.mark.asyncio
+async def test_playground_image_chat_normalizes_large_image_and_strips_web_search(client, monkeypatch) -> None:
+    import base64
+    from io import BytesIO
+    from PIL import Image
+
+    client.post("/api/keys", json={"provider_id": "google_ai_studio", "key": "AIzaSyTestVisionKey1234567890", "label": "g"})
+    db = client.app.state.db
+    db.execute("UPDATE api_keys SET status = 'healthy'")
+
+    # Generate a noisy high-res PNG (>500 KB base64) to exercise server-side normalization
+    img = Image.effect_noise((1600, 1000), 60).convert("RGB")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    big_data_url = f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    assert len(big_data_url) > 480_000
+
+    captured = {}
+
+    async def fake_post(self, url, headers=None, json=None):
+        captured.update(json or {})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "I see textured noise."}}], "usage": {"prompt_tokens": 30, "completion_tokens": 6}},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    res = client.post(
+        "/api/playground/chat",
+        json={
+            "model": "auto:vision",
+            "web_search": "auto",
+            "image_data_url": big_data_url,
+            "messages": [{"role": "user", "content": "What is in this image?"}],
+        },
+    )
+    assert res.status_code == 200
+    assert "web_search" not in captured
+    user_parts = captured["messages"][-1]["content"]
+    assert isinstance(user_parts, list)
+    img_part = next(p for p in user_parts if p.get("type") == "image_url")
+    sent_url = img_part["image_url"]["url"]
+    assert sent_url.startswith("data:image/jpeg;base64,")
+    assert len(sent_url) < len(big_data_url)
 
 
 @pytest.mark.asyncio
@@ -155,7 +207,7 @@ async def test_direct_freellmapi_migrator_resolves_urls_and_profiles(client, mon
     prev = client.post(
         "/api/migrate/freellmapi/preview",
         json={
-            "base_url": "http://192.168.1.253:3001",
+            "base_url": "http://192.168.1.100:3001",
             "exported_json": paired,
             "only_healthy": True,
             "import_profiles": True,
@@ -299,7 +351,7 @@ async def test_freellmapi_preview_warns_on_401_even_with_bearer_token(client, mo
     res = client.post(
         "/api/migrate/freellmapi/preview",
         json={
-            "base_url": "http://192.168.1.253:3001",
+            "base_url": "http://192.168.1.100:3001",
             "bearer_token": "sk-proxy-only",
             "import_profiles": True,
         },
@@ -349,7 +401,7 @@ async def test_freellmapi_preview_uses_reauth_password_header_for_export(client,
     res = client.post(
         "/api/migrate/freellmapi/preview",
         json={
-            "base_url": "http://192.168.1.253:3001",
+            "base_url": "http://192.168.1.100:3001",
             "email": "admin@example.com",
             "password": "SuperSecret!",
             "only_healthy": True,
@@ -370,7 +422,7 @@ async def test_freellmapi_saved_credentials_reused_by_one_click_sync(client, mon
     upd = client.patch(
         "/api/settings",
         json={
-            "freellmapi_url": "http://192.168.1.253:3001",
+            "freellmapi_url": "http://192.168.1.100:3001",
             "freellmapi_email": "saved-admin@example.com",
             "freellmapi_password": "SavedPassword#1",
             "freellmapi_api_key": "fl_proxy_saved_token_999",
@@ -414,7 +466,7 @@ async def test_freellmapi_saved_credentials_reused_by_one_click_sync(client, mon
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
-    assert body["source_url"] == "http://192.168.1.253:3001"
+    assert body["source_url"] == "http://192.168.1.100:3001"
     assert seen_login == {"email": "saved-admin@example.com", "password": "SavedPassword#1"}
     assert "Bearer fl_proxy_saved_token_999" in seen_bearer
     assert any(m["model_id"] == "llama-3.3-70b-saved-cred" for m in client.get("/api/models").json())

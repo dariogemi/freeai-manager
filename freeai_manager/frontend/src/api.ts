@@ -24,18 +24,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     : { 'Content-Type': 'application/json', ...(init?.headers ?? {}) };
 
   const resp = await fetch(url, { ...init, headers });
+  const rawText = await resp.text();
   if (!resp.ok) {
     let message = `HTTP ${resp.status}`;
-    try {
-      const data = await resp.json();
-      message = typeof data?.detail === 'string' ? data.detail : JSON.stringify(data?.detail ?? data);
-    } catch {
-      const text = await resp.text();
-      if (text) message = text.slice(0, 200);
+    if (rawText) {
+      try {
+        const data = JSON.parse(rawText);
+        if (typeof data?.detail === 'string' && data.detail) {
+          message = data.detail;
+        } else if (data?.detail !== undefined) {
+          message = JSON.stringify(data.detail);
+        } else if (typeof data?.error?.message === 'string' && data.error.message) {
+          message = data.error.message;
+        } else {
+          message = JSON.stringify(data);
+        }
+      } catch {
+        const clean = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (resp.status === 413) {
+          message = `HTTP 413: Payload too large for proxy/Ingress. Try a smaller image.${clean ? ` (${clean.slice(0, 120)})` : ''}`;
+        } else if (resp.status === 504) {
+          message = `HTTP 504: Gateway timeout waiting for upstream model.${clean ? ` (${clean.slice(0, 120)})` : ''}`;
+        } else if (clean) {
+          message = `HTTP ${resp.status}: ${clean.slice(0, 240)}`;
+        }
+      }
     }
     throw new Error(message);
   }
-  return (await resp.json()) as T;
+  if (!rawText) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`Invalid JSON response (HTTP ${resp.status})`);
+  }
 }
 
 export const api = {

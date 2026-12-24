@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 StrategyType = Literal["balanced", "fastest", "smartest", "most_reliable", "round_robin"]
 WebSearchModeType = Literal["off", "auto", "always"]
@@ -281,9 +281,17 @@ class WhatsAppTestRequest(BaseModel):
 
 
 class WhatsAppInboundWebhook(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    type: str = ""
+    data: dict[str, Any] | None = None
     sender: str = ""
     chat_jid: str = ""
     message: str = ""
+    body: str = ""
+    message_id: str = ""
+    has_media: bool = False
+    media_mimetype: str = ""
     media_id: str = ""
     media_base64: str = ""
     from_me: bool = False

@@ -2,11 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { Globe, ImagePlus, Send, X } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
+import { compressImageFileToDataUrl, estimateDataUrlBytes } from '../imageUtils';
 import type { Assistant, Lang, Pool } from '../types';
 
 interface ChatItem {
   role: 'user' | 'assistant';
   content: string;
+  imagePreviewUrl?: string;
   meta?: {
     provider_id: string;
     model_id: string;
@@ -39,25 +41,32 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
       .catch(() => {});
   }, []);
 
-  const handleImagePick = (file: File | null) => {
+  const handleImagePick = async (file: File | null) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageData(reader.result);
-        setTarget('auto:vision');
-      }
-    };
-    reader.readAsDataURL(file);
+    setError('');
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file, 1280, 0.82);
+      setImageData(dataUrl);
+      setTarget('auto:vision');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!prompt.trim() || sending) return;
+    const trimmed = prompt.trim();
+    if ((!trimmed && !imageData) || sending) return;
+    const effectiveText = trimmed || 'Describe this image.';
     setSending(true);
     setError('');
-    const nextUser: ChatItem = { role: 'user', content: prompt.trim() };
-    const updated = [...messages, nextUser];
+    const prevMessages = messages;
+    const nextUser: ChatItem = {
+      role: 'user',
+      content: effectiveText,
+      imagePreviewUrl: imageData || undefined,
+    };
+    const updated = [...prevMessages, nextUser];
     setMessages(updated);
     setPrompt('');
     try {
@@ -70,6 +79,8 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
       setMessages([...updated, { role: 'assistant', content: res.reply, meta: res.meta }]);
       setImageData('');
     } catch (err) {
+      setMessages(prevMessages);
+      setPrompt(trimmed);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
@@ -134,6 +145,13 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
                   m.role === 'user' ? 'bg-indigo-600 text-white' : 'border border-slate-700 bg-slate-950 text-slate-100'
                 }`}
               >
+                {m.imagePreviewUrl && (
+                  <img
+                    src={m.imagePreviewUrl}
+                    alt="attached"
+                    className="mb-2 max-h-48 rounded-lg border border-white/15 object-contain"
+                  />
+                )}
                 {m.content}
               </div>
               {m.meta && (
@@ -179,8 +197,10 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
       {imageData && (
         <div className="flex items-center gap-3 rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-2 text-xs text-cyan-200">
           <img src={imageData} alt="preview" className="h-12 w-12 rounded object-cover" />
-          <span className="flex-1">Image attached (routed via auto:vision)</span>
-          <button onClick={() => setImageData('')} className="text-cyan-300 hover:text-white">
+          <span className="flex-1">
+            Image attached ({Math.max(1, Math.round(estimateDataUrlBytes(imageData) / 1024))} KB · routed via {target})
+          </span>
+          <button type="button" onClick={() => setImageData('')} className="text-cyan-300 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -192,7 +212,16 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
           className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-slate-700 bg-slate-900 px-3 text-slate-300 hover:bg-slate-800"
         >
           <ImagePlus className="h-5 w-5" />
-          <input type="file" accept="image/*" className="hidden" onChange={(e) => handleImagePick(e.target.files?.[0] ?? null)} />
+          <input
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0] ?? null;
+              e.target.value = '';
+              void handleImagePick(f);
+            }}
+          />
         </label>
         <input
           value={prompt}
@@ -202,7 +231,7 @@ export function PlaygroundView({ lang }: { lang: Lang }) {
         />
         <button
           type="submit"
-          disabled={sending || !prompt.trim()}
+          disabled={sending || (!prompt.trim() && !imageData)}
           className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
         >
           <Send className="h-4 w-4" />

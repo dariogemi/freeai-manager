@@ -304,7 +304,7 @@ export function ImportExportView({ lang }: { lang: Lang }) {
                 <input
                   value={liveUrl}
                   onChange={(e) => setLiveUrl(e.target.value)}
-                  placeholder="http://192.168.1.253:3001"
+                  placeholder="http://192.168.1.100:3001"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
                 />
               </div>

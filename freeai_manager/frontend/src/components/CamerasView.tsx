@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bell, Camera, Play, Plus, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import { api } from '../api';
 import { t } from '../i18n';
+import { compressImageFileToDataUrl } from '../imageUtils';
 import type { AlertChannel, AppSettings, CameraRule, Lang, VisionEvent } from '../types';
 
 function severityPill(sev: string): string {
@@ -497,10 +498,11 @@ export function CamerasView({ lang }: { lang: Lang }) {
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (!f) return;
-                    const reader = new FileReader();
-                    reader.onload = () => typeof reader.result === 'string' && setAnImage(reader.result);
-                    reader.readAsDataURL(f);
+                    compressImageFileToDataUrl(f, 1280, 0.82)
+                      .then((url) => setAnImage(url))
+                      .catch((err) => setMsg(err instanceof Error ? err.message : String(err)));
                   }}
                 />
               </label>

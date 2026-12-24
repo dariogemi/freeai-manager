@@ -994,8 +994,10 @@ class RouterEngine:
             elif cls.prefers_smart:
                 strategy_override = "smartest"
 
-        # Optional web search grounding (without mutating caller history)
+        # Optional web search grounding (without mutating caller history or leaking non-standard keys upstream)
         ws_override = str(body.get("web_search") or "") if isinstance(body.get("web_search"), str) else ("always" if body.get("web_search") is True else ("off" if body.get("web_search") is False else ""))
+        req_body = dict(req_body)
+        req_body.pop("web_search", None)
         req_body, web_sources = await self._maybe_ground_with_web_search(req_body, target, assistant, override_mode=ws_override)
         web_search_used = bool(web_sources)
 
@@ -1215,6 +1217,7 @@ class RouterEngine:
             if raw_key:
                 headers["Authorization"] = f"Bearer {raw_key}"
             upstream_body = dict(req_body)
+            upstream_body.pop("web_search", None)
             upstream_body["model"] = cand.model_id
             upstream_body["stream"] = True
 

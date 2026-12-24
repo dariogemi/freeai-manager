@@ -153,12 +153,12 @@ class WhatsAppBridgeService:
                         for c in raw_chats:
                             if not isinstance(c, dict):
                                 continue
-                            jid = str(c.get("jid") or c.get("id") or "").strip()
+                            jid = str(c.get("chat_jid") or c.get("jid") or c.get("id") or "").strip()
                             name = str(c.get("name") or c.get("push_name") or jid).strip()
                             if jid:
                                 target_type = "group_id" if jid.endswith("@g.us") else "number"
                                 dest = jid if jid.endswith("@g.us") else jid.split("@")[0].split(":")[0]
-                                chats.append({"id": dest, "name": name, "type": target_type})
+                                chats.append({"id": dest, "name": name, "type": target_type, "archived": bool(c.get("archived", False))})
                 else:
                     warnings.append(f"/api/chats HTTP {c_resp.status_code}")
             except Exception as exc:
@@ -237,14 +237,30 @@ class WhatsAppBridgeService:
         enabled = bool(self.db.get_setting("whatsapp_bot_enabled", False)) or force_enable
         if not enabled:
             return {"handled": False, "reason": "bot_disabled"}
-        if event.get("from_me") or event.get("fromMe"):
+        outer_type = str(event.get("type") or event.get("event") or "").strip().lower()
+        if isinstance(event.get("data"), dict):
+            if outer_type and outer_type not in ("message", "message_received", "inbound"):
+                return {"handled": False, "reason": f"ignored_event:{outer_type}"}
+            payload = event["data"]
+        else:
+            payload = event
+
+        if payload.get("from_me") or payload.get("fromMe"):
             return {"handled": False, "reason": "self_message"}
 
-        sender = str(event.get("sender") or event.get("from") or "").strip()
-        chat_jid = str(event.get("chat_jid") or event.get("chat") or sender).strip()
-        text = str(event.get("message") or event.get("text") or event.get("body") or "").strip()
-        media_id = str(event.get("media_id") or "").strip()
-        media_b64 = str(event.get("media_base64") or "").strip()
+        sender = str(payload.get("sender") or payload.get("from") or "").strip()
+        chat_jid = str(payload.get("chat_jid") or payload.get("chat") or payload.get("from") or sender).strip()
+        text = str(payload.get("message") or payload.get("text") or payload.get("body") or "").strip()
+        media_mime = str(payload.get("media_mimetype") or payload.get("mime_type") or "").strip().lower()
+        media_id = str(payload.get("media_id") or "").strip()
+        if (
+            not media_id
+            and payload.get("has_media")
+            and payload.get("message_id")
+            and (not media_mime or media_mime.startswith("image/"))
+        ):
+            media_id = str(payload.get("message_id")).strip()
+        media_b64 = str(payload.get("media_base64") or "").strip()
 
         if not self.is_sender_allowed(sender, chat_jid):
             return {"handled": False, "reason": "sender_not_allowed", "sender": sender, "chat_jid": chat_jid}
@@ -365,7 +381,7 @@ class WhatsAppBridgeService:
                         evt_type = str(data.get("type") or data.get("event") or "").lower()
                         payload = data.get("data") if isinstance(data.get("data"), dict) else data
                         if evt_type in ("message", "message_received", "inbound", ""):
-                            if payload.get("message") or payload.get("text") or payload.get("body"):
+                            if payload.get("message") or payload.get("text") or payload.get("body") or payload.get("has_media"):
                                 await self.handle_inbound_event(payload)
             except asyncio.CancelledError:
                 return

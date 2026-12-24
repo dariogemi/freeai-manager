@@ -358,3 +358,100 @@ async def test_poll_frigate_once_matches_and_deduplicates(client, monkeypatch) -
     timeline = client.get("/api/vision/timeline").json()
     assert len(timeline) == 1
     assert timeline[0]["frigate_event_id"] == "evt-001"
+
+
+def test_whatsapp_list_targets_parses_chat_jid_and_webhook_envelope(client, monkeypatch) -> None:
+    client.patch(
+        "/api/settings",
+        json={
+            "whatsapp_bridge_url": "http://bridge.local:8765",
+            "whatsapp_bot_enabled": True,
+            "whatsapp_bot_allowed_senders": ["59899123456"],
+            "whatsapp_bot_prefix": "!ai",
+        },
+    )
+
+    jpeg_bytes = _make_test_image_bytes(640, 360, "JPEG")
+    get_calls: list[str] = []
+    post_calls: list[dict] = []
+    captured_router_req: dict = {}
+
+    async def fake_get(self, url, params=None, headers=None):
+        u = str(url)
+        get_calls.append(u)
+        if u.endswith("/api/groups"):
+            return httpx.Response(
+                200,
+                json={"groups": [{"jid": "1203630001@g.us", "name": "Hogar"}]},
+                request=httpx.Request("GET", url),
+            )
+        if u.endswith("/api/chats"):
+            return httpx.Response(
+                200,
+                json={"chats": [{"chat_jid": "59899123456@s.whatsapp.net", "name": "Alice", "archived": False}]},
+                request=httpx.Request("GET", url),
+            )
+        if u.endswith("/api/media/MSG_IMG_1"):
+            return httpx.Response(
+                200,
+                content=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                request=httpx.Request("GET", url),
+            )
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    async def fake_post(self, url, headers=None, json=None):
+        post_calls.append({"url": str(url), "json": json})
+        return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
+
+    async def fake_chat(req):
+        captured_router_req.update(req)
+        return _make_fake_route_result("Veo un patio tranquilo.")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(client.app.state.router_engine, "chat_completion", fake_chat)
+
+    # 1. GET /api/whatsapp/targets parses StoredChat.chat_jid properly
+    t_res = client.get("/api/whatsapp/targets")
+    assert t_res.status_code == 200
+    t_body = t_res.json()
+    assert any(g["id"] == "1203630001@g.us" and g["name"] == "Hogar" for g in t_body["groups"])
+    assert any(c["id"] == "59899123456" and c["name"] == "Alice" and c["archived"] is False for c in t_body["chats"])
+
+    # 2. Native ha-whatsapp-bridge-app webhook envelope with image attachment
+    in_res = client.post(
+        "/api/whatsapp/inbound",
+        json={
+            "v": 1,
+            "type": "message_received",
+            "account_id": "default",
+            "data": {
+                "message_id": "MSG_IMG_1",
+                "chat_jid": "59899123456@s.whatsapp.net",
+                "sender": "59899123456",
+                "body": "!ai que ves?",
+                "from_me": False,
+                "has_media": True,
+                "media_mimetype": "image/jpeg",
+            },
+        },
+    )
+    assert in_res.status_code == 200
+    in_body = in_res.json()
+    assert in_body["handled"] is True
+    assert in_body["model_target"] == "auto:vision"
+    assert any(u.endswith("/api/media/MSG_IMG_1") for u in get_calls)
+    assert captured_router_req["model"] == "auto:vision"
+    assert len(post_calls) == 1
+    assert post_calls[0]["url"] == "http://bridge.local:8765/api/ha-send"
+
+    # 3. Non-message envelope events are ignored cleanly
+    ign_res = client.post(
+        "/api/whatsapp/inbound",
+        json={"v": 1, "type": "reaction", "data": {"sender": "59899123456", "emoji": "👍"}},
+    )
+    assert ign_res.status_code == 200
+    assert ign_res.json()["handled"] is False
+    assert ign_res.json()["reason"].startswith("ignored_event:")
+

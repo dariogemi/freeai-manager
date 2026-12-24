@@ -203,7 +203,7 @@ export function AlertsWhatsAppView({ lang }: { lang: Lang }) {
               list="wa-targets-list"
               value={allowInput}
               onChange={(e) => setAllowInput(e.target.value)}
-              placeholder="e.g. 59896216996 or 120363...@g.us"
+              placeholder="e.g. 15550199999 or 120363...@g.us"
               className="flex-1 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
             />
             <button onClick={() => handleAddAllow(allowInput)} className="rounded bg-indigo-600 px-3 py-1.5 text-white">Add</button>
