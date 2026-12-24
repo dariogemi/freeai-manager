@@ -113,11 +113,18 @@ class CatalogService:
                 for m in provider.get("seed_models", []):
                     conn.execute(
                         """
-                        INSERT OR IGNORE INTO models (
+                        INSERT INTO models (
                             provider_id, model_id, display_name,
                             supports_vision, supports_tools, supports_json,
                             context_window, is_free, enabled, source, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'seed', ?)
+                        ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                            supports_vision = MAX(models.supports_vision, excluded.supports_vision),
+                            supports_tools = MAX(models.supports_tools, excluded.supports_tools),
+                            supports_json = MAX(models.supports_json, excluded.supports_json),
+                            context_window = MAX(models.context_window, excluded.context_window),
+                            is_free = MAX(models.is_free, excluded.is_free),
+                            updated_at = excluded.updated_at
                         """,
                         (
                             pid,

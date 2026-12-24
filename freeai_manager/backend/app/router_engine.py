@@ -803,7 +803,7 @@ class RouterEngine:
                             err_count=m_err,
                             model_latency_ms=m_lat,
                             feasibility_score=compute_feasibility_score(m, k),
-                            bandit_score=bandit_map.get((pid, mid), 0.62),
+                            bandit_score=bandit_map.get((pid, mid), 0.90),
                         )
                     )
             return out
@@ -1003,6 +1003,8 @@ class RouterEngine:
             if cls.needs_json:
                 needs_json = True
             prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            if needs_tools:
+                prompt_chars += len(json.dumps(req_body.get("tools") or []))
             if cls.prefers_smart or (needs_tools and prompt_chars >= 12000):
                 strategy_override = "smartest"
             elif cls.prefers_fast:
