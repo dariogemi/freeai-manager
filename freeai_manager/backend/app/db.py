@@ -459,6 +459,11 @@ class Database:
             conn.execute(
                 "UPDATE pools SET smart_prompt_routing = 1 WHERE slug = 'auto' AND smart_prompt_routing = 0"
             )
+            # Upgrade legacy default home_assistant max_tokens (512 -> 1536) so long briefings are never truncated
+            conn.execute(
+                "UPDATE assistants SET max_tokens = 1536, updated_at = ? WHERE slug = 'home_assistant' AND max_tokens = 512",
+                (now,),
+            )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         row = self.fetch_one("SELECT value FROM settings WHERE key = ?", (key,))

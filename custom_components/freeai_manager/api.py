@@ -53,7 +53,7 @@ class FreeAIManagerClient:
     async def async_chat_completions(
         self,
         payload: dict[str, Any],
-        timeout: float = 60.0,
+        timeout: float = 90.0,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/v1/chat/completions"
         try:
@@ -73,7 +73,7 @@ class FreeAIManagerClient:
     async def async_analyze_camera(
         self,
         payload: dict[str, Any],
-        timeout: float = 60.0,
+        timeout: float = 90.0,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/api/vision/analyze"
         try:

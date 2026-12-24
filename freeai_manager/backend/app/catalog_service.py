@@ -45,18 +45,38 @@ class CatalogService:
         self.load_local_catalog()
         self._load_models_dev_cache()
 
+    @staticmethod
+    def _version_tuple(raw: Any) -> tuple[int, ...]:
+        parts: list[int] = []
+        for tok in str(raw or "0").strip().lstrip("v").split("."):
+            try:
+                parts.append(int(tok))
+            except ValueError:
+                parts.append(0)
+        return tuple(parts) if parts else (0,)
+
     def load_local_catalog(self) -> None:
-        data: dict[str, Any] | None = None
+        cached_data: dict[str, Any] | None = None
+        embedded_data: dict[str, Any] | None = None
         if self.settings.catalog_cache_path.exists():
             try:
                 cached = json.loads(self.settings.catalog_cache_path.read_text(encoding="utf-8"))
                 if isinstance(cached, dict) and cached.get("providers"):
-                    data = cached.get("catalog", cached)
+                    cached_data = cached.get("catalog", cached)
                     self._catalog_etag = str(cached.get("etag", ""))
             except (OSError, json.JSONDecodeError) as exc:
                 logger.warning("Failed to read catalog cache: %s", exc)
-        if data is None and self.settings.catalog_path.exists():
-            data = json.loads(self.settings.catalog_path.read_text(encoding="utf-8"))
+        if self.settings.catalog_path.exists():
+            try:
+                embedded_data = json.loads(self.settings.catalog_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Failed to read embedded catalog: %s", exc)
+
+        data: dict[str, Any] | None = cached_data
+        if embedded_data is not None:
+            if cached_data is None or self._version_tuple(embedded_data.get("version")) > self._version_tuple(cached_data.get("version")):
+                data = embedded_data
+                self._catalog_etag = ""
         if data is None:
             logger.error("No catalog file found at %s", self.settings.catalog_path)
             return

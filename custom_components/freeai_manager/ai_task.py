@@ -66,6 +66,14 @@ class FreeAIManagerAITaskEntity(
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry.entry_id}_ai_task"
 
+    def _resolve_text_pool(self) -> str:
+        """Choose the best general-text pool (preferring auto:ha_assist if configured, else auto)."""
+        pools = (self.coordinator.data or {}).get("pools") or []
+        slugs = {str(p.get("slug") or "") for p in pools if isinstance(p, dict)}
+        if "auto:ha_assist" in slugs:
+            return "auto:ha_assist"
+        return "auto"
+
     async def _async_generate_data(
         self,
         task: ai_task.GenDataTask,
@@ -79,7 +87,12 @@ class FreeAIManagerAITaskEntity(
                 if part:
                     image_parts.append(part)
 
-        model_target = "auto:vision" if image_parts else "auto:ai_task"
+        if image_parts:
+            model_target = "auto:vision"
+        elif task.structure:
+            model_target = "auto:ai_task"
+        else:
+            model_target = self._resolve_text_pool()
         user_content: str | list[dict[str, Any]]
         if image_parts:
             user_content = [{"type": "text", "text": task.instructions}, *image_parts]
@@ -114,7 +127,7 @@ class FreeAIManagerAITaskEntity(
             "model": model_target,
             "messages": messages,
             "temperature": 0.1 if task.structure else 0.3,
-            "max_tokens": 2048,
+            "max_tokens": 4096,
             "stream": False,
         }
         if task.structure:

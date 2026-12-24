@@ -106,6 +106,12 @@ class FreeAIManagerConversationEntity(
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
 
+    @property
+    def supported_features(self) -> conversation.ConversationEntityFeature:
+        if bool(self._current_assistant().get("expose_ha_tools", True)):
+            return conversation.ConversationEntityFeature.CONTROL
+        return conversation.ConversationEntityFeature(0)
+
     def _current_assistant(self) -> dict[str, Any]:
         for item in (self.coordinator.data or {}).get("assistants") or []:
             if item.get("slug") == self._slug:
@@ -143,7 +149,7 @@ class FreeAIManagerConversationEntity(
                 "model": f"assistant:{self._slug}",
                 "messages": _chat_log_to_openai_messages(chat_log),
                 "temperature": float(assistant.get("temperature", 0.3)),
-                "max_tokens": int(assistant.get("max_tokens", 512)),
+                "max_tokens": int(assistant.get("max_tokens", 1536)),
                 "stream": False,
             }
             if tools:
