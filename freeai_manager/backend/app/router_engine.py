@@ -34,6 +34,7 @@ _PROVIDER_PRIORITY: dict[str, int] = {
     "cerebras": 2,
     "mistral": 4,
     "nvidia_nim": 4,
+    "abliteration": 4,
     "openrouter": 5,
     "github_models": 6,
     "sambanova": 7,
@@ -908,15 +909,16 @@ class RouterEngine:
                 )
             )
         else:
-            # balanced — uses contextual bandit UCB score when available, respecting provider tier
+            # balanced — respects provider tier while demoting underperforming models via bandit feedback
             candidates.sort(
                 key=lambda c: (
                     p_rank(c),
                     health_rank(c.health_status),
                     free_rank(c.is_free),
                     status_rank(c.status),
-                    -round(c.bandit_score, 2),
+                    1 if c.bandit_score < 0.70 else 0,
                     prov_rank(c.provider_id),
+                    -round(c.bandit_score, 2),
                     -c.feasibility_score,
                     eff_lat(c),
                 )
@@ -1112,10 +1114,46 @@ class RouterEngine:
                         if cand.protocol == "anthropic"
                         else raw_json
                     )
+                    # Reasoning-model guard: if a model exhausted a small max_tokens on internal reasoning and returned empty content, retry once with more budget
+                    first_choice = (payload.get("choices") or [{}])[0]
+                    first_msg = first_choice.get("message") or {}
+                    has_content = bool(str(first_msg.get("content") or "").strip())
+                    has_tcs = bool(first_msg.get("tool_calls"))
+                    has_reasoning = bool(str(first_msg.get("reasoning") or first_msg.get("reasoning_content") or "").strip())
+                    if not has_content and not has_tcs and has_reasoning and cand.protocol != "anthropic":
+                        cur_max = int(upstream_body.get("max_tokens") or upstream_body.get("max_completion_tokens") or 0)
+                        if 0 < cur_max < 1536:
+                            retry_body = dict(upstream_body)
+                            retry_body["max_tokens"] = max(1536, cur_max * 4)
+                            retry_body.pop("max_completion_tokens", None)
+                            resp2 = await client.post(url, headers=headers, json=retry_body)
+                            elapsed_ms = (time.perf_counter() - started) * 1000.0
+                            if resp2.status_code < 400:
+                                payload = resp2.json()
+                                first_choice = (payload.get("choices") or [{}])[0]
+                                first_msg = first_choice.get("message") or {}
+                                has_content = bool(str(first_msg.get("content") or "").strip())
+                                has_tcs = bool(first_msg.get("tool_calls"))
+                        if not has_content and not has_tcs:
+                            last_err = f"{cand.provider_id}/{cand.model_id} returned empty content (reasoning exhausted token budget)"
+                            last_status = 502
+                            logger.debug("Failover after empty reasoning response: %s", last_err)
+                            continue
                     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
                     t_in = int(usage.get("prompt_tokens") or 0)
                     t_out = int(usage.get("completion_tokens") or 0)
 
+                    logger.info(
+                        "Routed %s -> %s/%s (%.0fms, tools=%d, vision=%s, in=%d, out=%d)",
+                        raw_requested,
+                        cand.provider_id,
+                        cand.model_id,
+                        elapsed_ms,
+                        len(req_body.get("tools") or []),
+                        needs_vision,
+                        t_in,
+                        t_out,
+                    )
                     self.health.record_success(cand.key_id, elapsed_ms, t_in, t_out)
                     self.record_model_success(cand.provider_id, cand.model_id, elapsed_ms)
                     self.record_bandit_outcome(cand.provider_id, cand.model_id, category, True, elapsed_ms, cand.context_window)

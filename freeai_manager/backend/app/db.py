@@ -252,6 +252,24 @@ DEFAULT_POOLS: list[dict[str, Any]] = [
         "free_only": 0,
         "is_system": 1,
     },
+    {
+        "slug": "auto:uncensored",
+        "name": "Uncensored / Creative",
+        "description": "Prioritizes Abliteration AI unfiltered models (vision & text) with automatic fallback to free providers if unavailable.",
+        "strategy": "balanced",
+        "require_vision": 0,
+        "require_tools": 0,
+        "require_json": 0,
+        "free_only": 0,
+        "preferred_models": [
+            "abliteration/abliterated-model-large-flash-v2",
+            "abliteration/abliterated-model-large-v2",
+            "abliteration/abliterated-model",
+            "abliteration/abliterated-model-large-flash",
+            "abliteration/arlen-1",
+        ],
+        "is_system": 1,
+    },
 ]
 
 DEFAULT_ASSISTANT = {
@@ -416,7 +434,7 @@ class Database:
                         slug, name, description, strategy,
                         require_vision, require_tools, require_json, free_only,
                         allowed_providers_json, preferred_models_json, enabled, is_system
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
                         pool["slug"],
@@ -427,6 +445,8 @@ class Database:
                         pool["require_tools"],
                         pool["require_json"],
                         pool["free_only"],
+                        json.dumps(pool.get("allowed_providers", [])),
+                        json.dumps(pool.get("preferred_models", [])),
                         pool["is_system"],
                     ),
                 )

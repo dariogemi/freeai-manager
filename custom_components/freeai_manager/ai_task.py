@@ -44,27 +44,47 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the FreeAI Manager AI Task entity."""
+    """Set up FreeAI Manager AI Task entities (standard + uncensored pool)."""
     coordinator: FreeAIManagerCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([FreeAIManagerAITaskEntity(coordinator, entry)])
+    async_add_entities(
+        [
+            FreeAIManagerAITaskEntity(coordinator, entry),
+            FreeAIManagerAITaskEntity(
+                coordinator,
+                entry,
+                pool_override="auto:uncensored",
+                suffix="uncensored",
+                name="AI Task (Uncensored)",
+            ),
+        ]
+    )
 
 
 class FreeAIManagerAITaskEntity(
     CoordinatorEntity[FreeAIManagerCoordinator],
     ai_task.AITaskEntity,
 ):
-    """AI Task entity routed through FreeAI Manager pools (auto:ai_task / auto:vision)."""
+    """AI Task entity routed through FreeAI Manager pools (auto:ai_task / auto:vision / auto:uncensored)."""
 
     _attr_has_entity_name = True
-    _attr_name = "AI Task"
     _attr_supported_features = (
         ai_task.AITaskEntityFeature.GENERATE_DATA
         | ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
     )
 
-    def __init__(self, coordinator: FreeAIManagerCoordinator, entry: ConfigEntry) -> None:
+    def __init__(
+        self,
+        coordinator: FreeAIManagerCoordinator,
+        entry: ConfigEntry,
+        *,
+        pool_override: str = "",
+        suffix: str = "",
+        name: str = "AI Task",
+    ) -> None:
         super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_ai_task"
+        self._pool_override = pool_override
+        self._attr_name = name
+        self._attr_unique_id = f"{entry.entry_id}_ai_task_{suffix}" if suffix else f"{entry.entry_id}_ai_task"
 
     def _resolve_text_pool(self) -> str:
         """Choose the best general-text pool (preferring auto:ha_assist if configured, else auto)."""
@@ -87,7 +107,9 @@ class FreeAIManagerAITaskEntity(
                 if part:
                     image_parts.append(part)
 
-        if image_parts:
+        if self._pool_override:
+            model_target = self._pool_override
+        elif image_parts:
             model_target = "auto:vision"
         elif task.structure:
             model_target = "auto:ai_task"

@@ -245,3 +245,62 @@ async def test_free_priority_and_openrouter_free_only_discovery(client, monkeypa
     paid_row = db.fetch_one("SELECT enabled, is_free FROM models WHERE provider_id = 'openrouter' AND model_id = 'vendor/paid-model'")
     assert free_row["is_free"] == 1 and free_row["enabled"] == 1
     assert paid_row["is_free"] == 0 and paid_row["enabled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_abliteration_uncensored_pool_and_reasoning_retry(client, monkeypatch) -> None:
+    # Prefix detection must map ak_ keys to native 'abliteration'
+    assert client.app.state.catalog.detect_provider_from_key_prefix("ak_testkey1234567890") == "abliteration"
+
+    client.post("/api/keys", json={"provider_id": "agnes", "key": "sk-agnes-free1111111111", "label": "ag"})
+    client.post("/api/keys", json={"provider_id": "abliteration", "key": "ak_paid2222222222222222", "label": "ab"})
+    db = client.app.state.db
+    db.execute("UPDATE api_keys SET status = 'healthy'")
+
+    engine = client.app.state.router_engine
+    # Free 'auto' pool must still prefer free Agnes over paid Abliteration
+    auto_cands = engine.get_candidates("auto")
+    assert auto_cands[0].provider_id == "agnes"
+    # Dedicated 'auto:uncensored' pool must prioritize Abliteration
+    unc_cands = engine.get_candidates("auto:uncensored")
+    assert unc_cands[0].provider_id == "abliteration"
+    assert unc_cands[0].model_id == "abliterated-model-large-flash-v2"
+
+    # Reasoning-model guard: if max_tokens is small and content is null while reasoning is set, retry with larger max_tokens
+    seen_max: list[int] = []
+
+    async def fake_post(self, url, headers=None, json=None):
+        seen_max.append(int((json or {}).get("max_tokens") or 0))
+        if len(seen_max) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-r1",
+                    "object": "chat.completion",
+                    "model": json["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "reasoning": "thinking..."}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 16, "total_tokens": 26},
+                },
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-r2",
+                "object": "chat.completion",
+                "model": json["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK final"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50},
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    res = client.post(
+        "/v1/chat/completions",
+        json={"model": "auto:uncensored", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16},
+    )
+    assert res.status_code == 200
+    assert res.headers.get("X-FreeAI-Provider") == "abliteration"
+    assert res.json()["choices"][0]["message"]["content"] == "OK final"
+    assert len(seen_max) == 2 and seen_max[0] == 16 and seen_max[1] >= 1536

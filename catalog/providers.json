@@ -1,6 +1,6 @@
 {
-  "version": "1.1.1",
-  "updated_at": "2026-12-24T00:00:00Z",
+  "version": "1.1.2",
+  "updated_at": "2026-12-25T00:00:00Z",
   "china_blocklist_ids": [
     "modelscope",
     "siliconflow_cn",
@@ -582,6 +582,42 @@
       "seed_models": [
         {"id": "agnes-3.0-flash", "display_name": "Agnes 3.0 Flash", "vision": true, "tools": true, "json_mode": true, "context_window": 524288, "is_free": true},
         {"id": "agnes-2.5-flash", "display_name": "Agnes 2.5 Flash", "vision": true, "tools": true, "json_mode": true, "context_window": 524288, "is_free": true}
+      ]
+    },
+    {
+      "id": "abliteration",
+      "aliases": ["abliteration_ai", "abliteration-ai", "ablit"],
+      "name": "Abliteration AI",
+      "tier": "paid",
+      "onboarding": "global_card_or_paid",
+      "requires_card": false,
+      "auth_methods": ["email", "google"],
+      "region_restrictions": [],
+      "api_key_url": "https://abliteration.ai/console/api-keys",
+      "docs_url": "https://abliteration.ai/docs",
+      "base_url": "https://api.abliteration.ai/v1",
+      "protocol": "openai",
+      "models_endpoint": "/models",
+      "key_prefixes": ["ak_"],
+      "env_vars": ["ABLITERATION_API_KEY", "ABLIT_KEY"],
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "json_mode": true,
+        "embeddings": false,
+        "stt": false,
+        "tts": false
+      },
+      "default_rpm": 60,
+      "default_rpd": 5000,
+      "notes": "Unfiltered/abliterated long-context models (1M ctx, vision, tools, reasoning). Pay-as-you-go; prioritized in the auto:uncensored pool while free pools stay free.",
+      "seed_models": [
+        {"id": "abliterated-model-large-flash-v2", "display_name": "Abliterated Large Flash v2", "vision": true, "tools": true, "json_mode": true, "context_window": 1048576, "is_free": false},
+        {"id": "abliterated-model-large-flash", "display_name": "Abliterated Large Flash", "vision": true, "tools": true, "json_mode": true, "context_window": 1048576, "is_free": false},
+        {"id": "abliterated-model", "display_name": "Abliterated Model", "vision": true, "tools": true, "json_mode": true, "context_window": 262144, "is_free": false},
+        {"id": "abliterated-model-large-v2", "display_name": "Abliterated Large v2", "vision": false, "tools": true, "json_mode": true, "context_window": 1000000, "is_free": false},
+        {"id": "abliterated-model-large", "display_name": "Abliterated Large", "vision": false, "tools": true, "json_mode": true, "context_window": 1000000, "is_free": false},
+        {"id": "arlen-1", "display_name": "Arlen 1", "vision": true, "tools": true, "json_mode": true, "context_window": 1048576, "is_free": false}
       ]
     },
     {

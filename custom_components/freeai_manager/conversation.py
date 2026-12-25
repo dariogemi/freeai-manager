@@ -22,13 +22,13 @@ from .coordinator import FreeAIManagerCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 
-def _format_tool_for_openai(tool: llm.Tool) -> dict[str, Any]:
+def _format_tool_for_openai(tool: llm.Tool, custom_serializer: Any = None) -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
             "name": tool.name,
             "description": tool.description or "",
-            "parameters": convert(tool.parameters),
+            "parameters": convert(tool.parameters, custom_serializer=custom_serializer),
         },
     }
 
@@ -139,7 +139,10 @@ class FreeAIManagerConversationEntity(
             return err.as_conversation_result()
 
         tools = (
-            [_format_tool_for_openai(tool) for tool in chat_log.llm_api.tools]
+            [
+                _format_tool_for_openai(tool, chat_log.llm_api.custom_serializer)
+                for tool in chat_log.llm_api.tools
+            ]
             if chat_log.llm_api
             else None
         )
